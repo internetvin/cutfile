@@ -1,0 +1,28 @@
+{
+  "name": "cutfile",
+  "version": "0.1.0",
+  "description": "Cutfile (.cut) — Single-file, cross-platform Computational Film Container & Runtime (SQLite CUT1)",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "bin": {
+    "cutfile": "./bin/cutfile.mjs",
+    "cutfile": "./bin/cutfile.mjs"
+  },
+  "scripts": {
+    "demo": "node --no-warnings ./bin/cutfile.mjs demo",
+    "test": "node --no-warnings ./bin/cutfile.mjs test"
+  },
+  "keywords": [
+    "video",
+    "film",
+    "editing",
+    "ai-filmmaking",
+    "sqlite",
+    "computational-film",
+    "cutfile",
+    "cutfile"
+  ]
+}

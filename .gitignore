@@ -1,0 +1,10 @@
+.DS_Store
+__pycache__/
+*.pyc
+node_modules/
+rust/target/
+swift/.build/
+demo/
+.cut-audio/
+.cut-renders/
+*.tmp.wav
