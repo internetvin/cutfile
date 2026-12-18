@@ -9,9 +9,11 @@
  *   node --no-warnings cutfile/web-inspector/serve.ts <file.cut> [--port 4173] [--host 127.0.0.1]
  */
 
-import { createReadStream, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve as pathResolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
@@ -24,6 +26,145 @@ import { Cutfile } from "../ts/store.ts";
 import type { MetaObject, ResolvedNode, ResolveOptions } from "../ts/types.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const BROWSER_CACHE_DIR =
+  process.env.CUTFILE_BROWSER_CACHE_DIR?.trim() || join(homedir(), ".cache", "cutfile-browser-cache");
+
+const VIDEO_EXTS = new Set([".mp4", ".m4v", ".mov", ".mxf", ".mkv", ".avi", ".mts", ".m2ts", ".webm"]);
+const BROWSER_SAFE_H264_PIX_FMTS = new Set(["yuv420p", "yuvj420p"]);
+const BROWSER_SAFE_AUDIO_CODECS = new Set(["aac", "mp3", "opus", "vorbis", "flac"]);
+
+const probeCompatibilityCache = new Map<string, boolean>();
+const inFlightBrowserTranscodes = new Map<string, Promise<string>>();
+
+function isBrowserPlayableVideo(fullPath: string, size: number, mtimeMs: number): boolean {
+  const ext = extname(fullPath).toLowerCase();
+  if (!VIDEO_EXTS.has(ext)) return true;
+
+  const probeKey = `${fullPath}|${size}|${mtimeMs}`;
+  const cached = probeCompatibilityCache.get(probeKey);
+  if (cached !== undefined) return cached;
+
+  const res = spawnSync(
+    "ffprobe",
+    ["-v", "error", "-show_entries", "stream=codec_type,codec_name,pix_fmt", "-of", "json", fullPath],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+  );
+  if (res.status !== 0 || !res.stdout) {
+    probeCompatibilityCache.set(probeKey, true);
+    return true;
+  }
+
+  try {
+    const parsed = JSON.parse(res.stdout) as {
+      streams?: Array<{ codec_type?: string; codec_name?: string; pix_fmt?: string }>;
+    };
+    const streams = parsed.streams ?? [];
+    const video = streams.find((s) => s.codec_type === "video");
+    const audio = streams.find((s) => s.codec_type === "audio");
+
+    let videoOk = false;
+    if (!video) {
+      videoOk = true;
+    } else if (ext === ".mp4" || ext === ".m4v") {
+      videoOk =
+        video.codec_name === "h264" &&
+        typeof video.pix_fmt === "string" &&
+        BROWSER_SAFE_H264_PIX_FMTS.has(video.pix_fmt);
+    } else if (ext === ".webm") {
+      videoOk = video.codec_name === "vp8" || video.codec_name === "vp9" || video.codec_name === "av1";
+    }
+
+    const audioOk =
+      !audio || (typeof audio.codec_name === "string" && BROWSER_SAFE_AUDIO_CODECS.has(audio.codec_name));
+
+    const playable = videoOk && audioOk;
+    probeCompatibilityCache.set(probeKey, playable);
+    return playable;
+  } catch {
+    probeCompatibilityCache.set(probeKey, true);
+    return true;
+  }
+}
+
+function runFfmpegAsync(args: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("ffmpeg", args, { stdio: ["ignore", "ignore", "pipe"] });
+    let stderr = "";
+    child.stderr?.on("data", (chunk) => {
+      stderr += String(chunk);
+    });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`ffmpeg exited with code ${code}: ${stderr.slice(-400)}`));
+    });
+  });
+}
+
+/**
+ * Ensures a video file is playable by HTML5 `<video>` without EVER modifying the `.cut` file.
+ * Browser-safe 8-bit H.264 `.mp4` / `.webm` files stream directly from the original path.
+ * Camera codecs browsers reject (10-bit 4:2:2, ProRes, MXF, PCM `.mov`, etc.) are transcoded once
+ * into `~/.cache/cutfile-browser-cache/` and served from there while `.cut` stays pointed at the source.
+ */
+async function resolveBrowserPlayablePath(fullPath: string): Promise<string> {
+  const st = statSync(fullPath);
+  if (isBrowserPlayableVideo(fullPath, st.size, st.mtimeMs)) {
+    return fullPath;
+  }
+
+  const cacheKey = createHash("sha256")
+    .update(`${fullPath}|${st.size}|${st.mtimeMs}|v1`)
+    .digest("hex")
+    .slice(0, 20);
+  mkdirSync(BROWSER_CACHE_DIR, { recursive: true });
+  const cachedPath = join(BROWSER_CACHE_DIR, `${cacheKey}.mp4`);
+  if (existsSync(cachedPath)) {
+    return cachedPath;
+  }
+
+  const existingJob = inFlightBrowserTranscodes.get(cacheKey);
+  if (existingJob) {
+    return existingJob;
+  }
+
+  const job = (async () => {
+    const t0 = performance.now();
+    const tmpOut = join(BROWSER_CACHE_DIR, `${cacheKey}.${process.pid}.${Date.now()}.tmp.mp4`);
+    console.log(
+      `[Cutfile Player] Creating transient browser cache for ${basename(fullPath)} (source .cut untouched)...`
+    );
+
+    const commonPre = ["-y", "-loglevel", "error", "-i", fullPath, "-vf", "scale='min(1920,iw)':-2,format=yuv420p"];
+    const commonPost = ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", tmpOut];
+
+    try {
+      if (process.platform === "darwin") {
+        try {
+          await runFfmpegAsync([...commonPre, "-c:v", "h264_videotoolbox", "-b:v", "6000k", "-allow_sw", "1", ...commonPost]);
+        } catch {
+          await runFfmpegAsync([...commonPre, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", ...commonPost]);
+        }
+      } else {
+        await runFfmpegAsync([...commonPre, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", ...commonPost]);
+      }
+
+      renameSync(tmpOut, cachedPath);
+      console.log(
+        `[Cutfile Player] Browser cache ready in ${(performance.now() - t0).toFixed(0)}ms -> ${cachedPath}`
+      );
+      return cachedPath;
+    } catch (err) {
+      rmSync(tmpOut, { force: true });
+      throw err;
+    } finally {
+      inFlightBrowserTranscodes.delete(cacheKey);
+    }
+  })();
+
+  inFlightBrowserTranscodes.set(cacheKey, job);
+  return job;
+}
 
 function parseJson<T>(raw: unknown, fallback: T): T {
   if (typeof raw !== "string" || raw.length === 0) return fallback;
@@ -514,8 +655,9 @@ const server = createServer(async (req, res) => {
         sendJson(res, 404, { error: `Media file missing on disk: ${fullPath ?? assetId}` });
         return;
       }
-      const st = statSync(fullPath);
-      const ext = extname(fullPath).toLowerCase();
+      const streamPath = await resolveBrowserPlayablePath(fullPath);
+      const st = statSync(streamPath);
+      const ext = extname(streamPath).toLowerCase();
       const contentType =
         ext === ".mp4" || ext === ".m4v"
           ? "video/mp4"
@@ -547,7 +689,7 @@ const server = createServer(async (req, res) => {
         if (method === "HEAD") {
           res.end();
         } else {
-          createReadStream(fullPath, { start, end }).pipe(res);
+          createReadStream(streamPath, { start, end }).pipe(res);
         }
         return;
       }
@@ -561,7 +703,7 @@ const server = createServer(async (req, res) => {
       if (method === "HEAD") {
         res.end();
       } else {
-        createReadStream(fullPath).pipe(res);
+        createReadStream(streamPath).pipe(res);
       }
       return;
     }

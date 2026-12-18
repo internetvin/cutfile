@@ -180,7 +180,7 @@ async function initFromVideo(outPathRaw, videoPathRaw) {
     id: "SRC_VIDEO",
     kind: "video",
     uri: videoPath,
-    proxy_uri: videoPath,
+    proxy_uri: null,
     width,
     height,
     fps: { num: fpsNum, den: fpsDen },

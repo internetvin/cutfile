@@ -51,8 +51,9 @@ cutfile undo <film.cut>
 
 When the user gives you raw video(s) and asks you to edit them:
 
-1. **Link raw video in place (never duplicate multi-GB footage):**
-   - Point `assets.uri` (and `proxy_uri`) directly at the original video path on disk.
+1. **Link raw source video in place (NEVER replace `assets.uri` with a downgraded browser proxy):**
+   - Always point `assets.uri` directly at the real, original camera/source video path on disk (leave `proxy_uri` null unless the user explicitly has separate editorial proxies).
+   - **Never** transcode a lower-quality copy and put it into `assets.uri` (or `proxy_uri`) just to make a browser play it — `cutfile play` automatically caches transient browser-playable streams for ProRes, 10-bit 4:2:2, MXF, or PCM `.mov` footage in `~/.cache/cutfile-browser-cache/` without ever touching the `.cut` file.
    - Extract a lightweight 48 kHz PCM `.wav` (for the relevant clip window or whole interview) so `cutfile-rs audio` / `cutfile audio` can compile RAM radio edits in `<20ms`.
 2. **Index events for exact anchoring:**
    - Transcribe speech with `mlx_whisper` or Whisper (`word_timestamps=True`) if available and import into `.cut` using `importWhisperWords()` from `ts/events.ts`.
