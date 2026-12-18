@@ -12,6 +12,8 @@ import {
   type Asset,
   type EventInterval,
   type FilmConfig,
+  type GcBlobsOptions,
+  type GcBlobsResult,
   type LockEntry,
   type MetaObject,
   type NodeSpec,
@@ -23,6 +25,7 @@ import {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SCHEMA_SQL_PATH = join(__dirname, "..", "schema.sql");
+const HEAD_REVISION_META_KEY = "__cutfile_head_revision_id";
 
 const REVISIONS_DDL = `
 CREATE TABLE IF NOT EXISTS revisions (
@@ -241,6 +244,8 @@ export class Cutfile {
   getFilm(): FilmConfig {
     const row = this.db.prepare("SELECT * FROM film LIMIT 1").get() as Record<string, unknown> | undefined;
     if (!row) throw new Error("Cutfile file contains no film row");
+    const meta = parseJson<MetaObject>(row.meta, {});
+    delete meta[HEAD_REVISION_META_KEY];
     return {
       id: String(row.id),
       schema_version: String(row.schema_version),
@@ -252,7 +257,7 @@ export class Cutfile {
       sample_rate: Number(row.sample_rate),
       channels: Number(row.channels),
       target_lufs: Number(row.target_lufs),
-      meta: parseJson<MetaObject>(row.meta, {}),
+      meta,
     };
   }
 
@@ -592,30 +597,102 @@ export class Cutfile {
     }
   }
 
-  commitRevision(message: string, author = "agent", meta: MetaObject = {}): RevisionSummary {
-    const snapshot: Record<string, Record<string, unknown>[]> = {};
-    for (const table of SNAPSHOT_TABLES) {
-      const cols = table.columns.join(", ");
-      snapshot[table.name] = this.db
-        .prepare(`SELECT ${cols} FROM ${table.name} ORDER BY rowid ASC`)
-        .all() as Record<string, unknown>[];
+  private hasRevisionsTable(): boolean {
+    const row = this.db
+      .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'revisions'`)
+      .get();
+    return row !== undefined;
+  }
+
+  private readPersistedHeadRevisionId(): string | null {
+    const row = this.db.prepare("SELECT meta FROM film LIMIT 1").get() as { meta?: unknown } | undefined;
+    if (!row) return null;
+    const meta = parseJson<MetaObject>(row.meta, {});
+    const raw = meta[HEAD_REVISION_META_KEY];
+    return typeof raw === "string" && raw.length > 0 ? raw : null;
+  }
+
+  private writeHeadRevisionIdToFilmMeta(revisionId: string | null): void {
+    const row = this.db.prepare("SELECT id, meta FROM film LIMIT 1").get() as
+      | { id: unknown; meta?: unknown }
+      | undefined;
+    if (!row) return;
+    const meta = parseJson<MetaObject>(row.meta, {});
+    if (revisionId !== null) {
+      meta[HEAD_REVISION_META_KEY] = revisionId;
+    } else {
+      delete meta[HEAD_REVISION_META_KEY];
+    }
+    this.db.prepare("UPDATE film SET meta = ? WHERE id = ?").run(JSON.stringify(meta), String(row.id));
+  }
+
+  getHeadRevisionId(): string | null {
+    if (!this.hasRevisionsTable()) {
+      this.headRevisionId = null;
+      return null;
+    }
+
+    const persisted = this.readPersistedHeadRevisionId();
+    if (persisted !== null) {
+      const exists = this.db.prepare(`SELECT id FROM revisions WHERE id = ?`).get(persisted) as
+        | { id: string }
+        | undefined;
+      if (exists) {
+        this.headRevisionId = String(exists.id);
+        return this.headRevisionId;
+      }
     }
 
     const latest = this.db
       .prepare(`SELECT id FROM revisions ORDER BY rowid DESC LIMIT 1`)
       .get() as { id: string } | undefined;
-    const parentId = latest ? String(latest.id) : null;
+    this.headRevisionId = latest ? String(latest.id) : null;
+    return this.headRevisionId;
+  }
+
+  commitRevision(message: string, author = "agent", meta: MetaObject = {}): RevisionSummary {
+    const snapshot: Record<string, Record<string, unknown>[]> = {};
+    for (const table of SNAPSHOT_TABLES) {
+      const cols = table.columns.join(", ");
+      const rows = this.db
+        .prepare(`SELECT ${cols} FROM ${table.name} ORDER BY rowid ASC`)
+        .all() as Record<string, unknown>[];
+      if (table.name === "film") {
+        snapshot[table.name] = rows.map((row) => {
+          const metaObj = parseJson<MetaObject>(row.meta, {});
+          if (HEAD_REVISION_META_KEY in metaObj) {
+            const cleanMeta = { ...metaObj };
+            delete cleanMeta[HEAD_REVISION_META_KEY];
+            return { ...row, meta: JSON.stringify(cleanMeta) };
+          }
+          return row;
+        });
+      } else {
+        snapshot[table.name] = rows;
+      }
+    }
+
+    const parentId = this.getHeadRevisionId();
 
     const now = new Date();
     const id = `rev_${now.getTime().toString(36)}_${randomBytes(2).toString("hex")}`;
     const createdAt = now.toISOString();
 
-    this.db
-      .prepare(`
-        INSERT INTO revisions (id, parent_id, created_at, author, message, snapshot_json, meta)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `)
-      .run(id, parentId, createdAt, author, message, JSON.stringify(snapshot), JSON.stringify(meta));
+    this.db.exec("SAVEPOINT cutfile_commit_rev;");
+    try {
+      this.db
+        .prepare(`
+          INSERT INTO revisions (id, parent_id, created_at, author, message, snapshot_json, meta)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(id, parentId, createdAt, author, message, JSON.stringify(snapshot), JSON.stringify(meta));
+      this.writeHeadRevisionIdToFilmMeta(id);
+      this.db.exec("RELEASE SAVEPOINT cutfile_commit_rev;");
+    } catch (err) {
+      this.db.exec("ROLLBACK TO SAVEPOINT cutfile_commit_rev;");
+      this.db.exec("RELEASE SAVEPOINT cutfile_commit_rev;");
+      throw err;
+    }
 
     this.headRevisionId = id;
     return {
@@ -683,6 +760,7 @@ export class Cutfile {
             insert.run(...values);
           }
         }
+        this.writeHeadRevisionIdToFilmMeta(rev.id);
         const fkErrors = this.db.prepare("PRAGMA foreign_key_check").all();
         if (fkErrors.length > 0) {
           throw new Error(`Foreign key check failed after checkout of revision '${id}': ${JSON.stringify(fkErrors)}`);
@@ -713,16 +791,149 @@ export class Cutfile {
   }
 
   undoRevision(): RevisionSummary | null {
-    const cur = this.headRevisionId
-      ? (this.db.prepare(`SELECT parent_id FROM revisions WHERE id = ?`).get(this.headRevisionId) as
-          | { parent_id: string | null }
-          | undefined)
-      : (this.db.prepare(`SELECT parent_id FROM revisions ORDER BY rowid DESC LIMIT 1`).get() as
-          | { parent_id: string | null }
-          | undefined);
+    const headId = this.getHeadRevisionId();
+    if (!headId) return null;
+    const cur = this.db.prepare(`SELECT parent_id FROM revisions WHERE id = ?`).get(headId) as
+      | { parent_id: string | null }
+      | undefined;
     if (!cur || !cur.parent_id) return null;
     return this.checkoutRevision(String(cur.parent_id));
   }
+
+  pruneRevisions(keepCount: number): number {
+    if (!Number.isInteger(keepCount) || keepCount < 0) {
+      throw new RangeError(`keepCount must be a non-negative integer, got ${keepCount}`);
+    }
+    if (!this.hasRevisionsTable()) {
+      return 0;
+    }
+
+    const allRows = this.db
+      .prepare(`SELECT id FROM revisions ORDER BY rowid DESC`)
+      .all() as { id: string }[];
+    if (allRows.length <= keepCount) {
+      return 0;
+    }
+
+    const keepIds = new Set(allRows.slice(0, keepCount).map((r) => String(r.id)));
+    const toDelete = allRows.slice(keepCount).map((r) => String(r.id));
+
+    let nextHead: string | null | undefined;
+    this.db.exec("SAVEPOINT cutfile_prune_revs;");
+    try {
+      const del = this.db.prepare(`DELETE FROM revisions WHERE id = ?`);
+      for (let i = toDelete.length - 1; i >= 0; i--) {
+        del.run(toDelete[i]);
+      }
+      const currentHead = this.readPersistedHeadRevisionId();
+      if (currentHead !== null && !keepIds.has(currentHead)) {
+        nextHead = keepCount > 0 ? String(allRows[0].id) : null;
+        this.writeHeadRevisionIdToFilmMeta(nextHead);
+      }
+      this.db.exec("RELEASE SAVEPOINT cutfile_prune_revs;");
+    } catch (err) {
+      this.db.exec("ROLLBACK TO SAVEPOINT cutfile_prune_revs;");
+      this.db.exec("RELEASE SAVEPOINT cutfile_prune_revs;");
+      throw err;
+    }
+
+    if (nextHead !== undefined) {
+      this.headRevisionId = nextHead;
+    }
+    return toDelete.length;
+  }
+
+  gcBlobs(opts?: GcBlobsOptions): GcBlobsResult {
+    const includeRevisions = opts?.includeRevisions !== false;
+    const vacuum = opts?.vacuum !== false;
+    const dryRun = opts?.dryRun === true;
+
+    const referenced = new Set<string>();
+
+    const assetBlobs = this.db
+      .prepare(`SELECT DISTINCT blob_sha256 FROM assets WHERE blob_sha256 IS NOT NULL`)
+      .all() as { blob_sha256: string }[];
+    for (const row of assetBlobs) {
+      if (typeof row.blob_sha256 === "string" && row.blob_sha256.length > 0) {
+        referenced.add(row.blob_sha256);
+      }
+    }
+
+    const lockBlobs = this.db
+      .prepare(`SELECT DISTINCT blob_sha256 FROM locks WHERE blob_sha256 IS NOT NULL`)
+      .all() as { blob_sha256: string }[];
+    for (const row of lockBlobs) {
+      if (typeof row.blob_sha256 === "string" && row.blob_sha256.length > 0) {
+        referenced.add(row.blob_sha256);
+      }
+    }
+
+    if (includeRevisions && this.hasRevisionsTable()) {
+      const revRows = this.db.prepare(`SELECT snapshot_json FROM revisions`).all() as {
+        snapshot_json: string;
+      }[];
+      for (const revRow of revRows) {
+        const parsed = parseJson<Record<string, unknown>>(revRow.snapshot_json, {});
+        for (const tableKey of ["assets", "locks"] as const) {
+          const rows = parsed[tableKey];
+          if (!Array.isArray(rows)) continue;
+          for (const item of rows) {
+            if (item && typeof item === "object") {
+              const sha = (item as Record<string, unknown>).blob_sha256;
+              if (typeof sha === "string" && sha.length > 0) {
+                referenced.add(sha);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const blobRows = this.db
+      .prepare(`SELECT sha256, byte_length FROM blobs`)
+      .all() as { sha256: string; byte_length: number }[];
+
+    const unreferenced: { sha256: string; byte_length: number }[] = [];
+    let referencedBlobs = 0;
+    let reclaimedBytes = 0;
+
+    for (const blob of blobRows) {
+      const sha = String(blob.sha256);
+      if (referenced.has(sha)) {
+        referencedBlobs++;
+      } else {
+        const byteLength = Number(blob.byte_length);
+        unreferenced.push({ sha256: sha, byte_length: byteLength });
+        reclaimedBytes += byteLength;
+      }
+    }
+
+    const removedBlobs = unreferenced.length;
+    if (!dryRun && removedBlobs > 0) {
+      this.db.exec("BEGIN IMMEDIATE;");
+      try {
+        const del = this.db.prepare(`DELETE FROM blobs WHERE sha256 = ?`);
+        for (const blob of unreferenced) {
+          del.run(blob.sha256);
+        }
+        this.db.exec("COMMIT;");
+      } catch (err) {
+        this.db.exec("ROLLBACK;");
+        throw err;
+      }
+      if (vacuum) {
+        this.db.exec("VACUUM;");
+      }
+    }
+
+    return {
+      totalBlobs: blobRows.length,
+      referencedBlobs,
+      removedBlobs,
+      reclaimedBytes,
+      dryRun,
+    };
+  }
 }
 
-export type { AnchorEdge, RevisionRecord, RevisionSummary };
+export type { AnchorEdge, GcBlobsOptions, GcBlobsResult, RevisionRecord, RevisionSummary };

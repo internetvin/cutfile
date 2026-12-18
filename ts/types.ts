@@ -196,3 +196,17 @@ export interface RevisionSummary {
 export interface RevisionRecord extends RevisionSummary {
   snapshot_json: string;
 }
+
+export interface GcBlobsOptions {
+  includeRevisions?: boolean;
+  vacuum?: boolean;
+  dryRun?: boolean;
+}
+
+export interface GcBlobsResult {
+  totalBlobs: number;
+  referencedBlobs: number;
+  removedBlobs: number;
+  reclaimedBytes: number;
+  dryRun: boolean;
+}

@@ -10,6 +10,10 @@
  *   3. Resolver Edge Cases (cycles, nested branches, retimed media, event fallback, inactive-branch drop, trailing L-cut, deep op DAG)
  *   4. High-Scale Stress Benchmark (100,000 events, 500 spans / 1,000 takes, 10 branch points, 50 overlays; <50ms resolution & exact reflow)
  *   5. Revisions (commitRevision, listRevisions, checkoutRevision, undoRevision; blobs & events preserved)
+ *   6. Blender 3D Recipes & External Render Locks
+ *   7. Multi-Step Persistent Revisions & Blob GC (reopen head persistence, multi-step undo, gcBlobs, dump/load revisions)
+ *   8. Doctor, NLE Exporters (OTIO / FCPXML / SRT) & Declarative Authoring SDK (applyEditPatch commit & rollback)
+ *   9. Audio Retiming, BS.1770 LUFS Normalization & Blender Trust Gate
  */
 
 import assert from "node:assert/strict";
@@ -20,6 +24,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
+import { addBeat, addCodeOverlay, applyEditPatch } from "../ts/author.ts";
 import {
   attachBlenderRender,
   embedBlenderRecipe,
@@ -28,7 +33,10 @@ import {
   listBlenderNodes,
   renderBlenderNode,
 } from "../ts/blender.ts";
-import { compileAudioInRam, encodeWav16 } from "../ts/compile-audio.ts";
+import { compileAudioInRam, encodeWav16, measureIntegratedLufs } from "../ts/compile-audio.ts";
+import { diagnoseCutfile, gcCutfile } from "../ts/doctor.ts";
+import { exportFcpxml, exportOtio, exportSrt } from "../ts/export.ts";
+import { dumpFilmToJson, loadFilmFromJson } from "../ts/inspect.ts";
 import { verifyLocks } from "../ts/locks.ts";
 import { RationalTime } from "../ts/rational.ts";
 import { resolveFilm } from "../ts/resolve.ts";
@@ -1670,6 +1678,649 @@ ffmpeg -y -loglevel error -f lavfi -i "color=c=0xF59E0B@0.75:s=160x90:r=24:d=0.1
 
       return `embedded=${embedded.byte_length}B recipe, external lock=${rendered.cachedUri}, stale-detection & FFmpeg composite verified`;
     } finally {
+      file.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 7. Multi-Step Persistent Revisions & Blob GC
+// ---------------------------------------------------------------------------
+
+suite("7. Multi-Step Persistent Revisions & Blob GC", () => {
+  test("commitRevision x3 -> close/reopen -> undoRevision x2 -> getHeadRevisionId -> gcBlobs -> dump/load revisions", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "cutfile_rev_gc_test_"));
+    const cutPath = join(tmpDir, "persistent_revs.cut");
+    const reloadedPath = join(tmpDir, "reloaded_revs.cut");
+
+    try {
+      let rev1Id = "";
+      let rev2Id = "";
+      let rev3Id = "";
+      let liveBlobSha = "";
+      let rev1OnlyBlobSha = "";
+      let orphanBlobSha = "";
+
+      // Phase 1: Create film, commit 3 revisions with distinct blobs & timeline states, plus an unreferenced orphan blob
+      const f1 = Cutfile.create(cutPath, makeDefaultFilm("rev_gc_film", "seq_root"));
+      try {
+        rev1OnlyBlobSha = f1.putBlob("<html><body><script>window.renderFrame=()=>'v1';</script></body></html>", "text/html");
+        f1.putAsset({ id: "gfx_title", kind: "code", blob_sha256: rev1OnlyBlobSha, sha256: rev1OnlyBlobSha, engine: "html_canvas" });
+        f1.putSpan("s1", "t1");
+        f1.putTake("s1", "t1", new RationalTime(4, 1), [
+          { id: "n_s1_t1", kind: "card", params: { text: "Rev 1 (4s)" } },
+        ]);
+        f1.appendSequenceItem("seq_root", "span", "s1");
+
+        const r1 = f1.commitRevision("rev1: initial 4s cut", "editor", { step: 1 });
+        rev1Id = r1.id;
+        assert.equal(f1.getHeadRevisionId(), rev1Id);
+        assert.equal(r1.parent_id, null);
+
+        // Rev 2: replace asset blob & add take t2 (6s)
+        liveBlobSha = f1.putBlob("<html><body><script>window.renderFrame=()=>'v2';</script></body></html>", "text/html");
+        f1.putAsset({ id: "gfx_title", kind: "code", blob_sha256: liveBlobSha, sha256: liveBlobSha, engine: "html_canvas" });
+        f1.putTake("s1", "t2", new RationalTime(6, 1), [
+          { id: "n_s1_t2", kind: "card", params: { text: "Rev 2 (6s)" } },
+        ]);
+        f1.setActiveTake("s1", "t2");
+
+        const r2 = f1.commitRevision("rev2: swap to 6s take + v2 gfx", "editor", { step: 2 });
+        rev2Id = r2.id;
+        assert.equal(f1.getHeadRevisionId(), rev2Id);
+        assert.equal(r2.parent_id, rev1Id);
+
+        // Rev 3: add second span s2 (3s -> total 9s)
+        f1.putSpan("s2", "t1");
+        f1.putTake("s2", "t1", new RationalTime(3, 1), [
+          { id: "n_s2_t1", kind: "card", params: { text: "Rev 3 span 2 (3s)" } },
+        ]);
+        f1.appendSequenceItem("seq_root", "span", "s2");
+
+        const r3 = f1.commitRevision("rev3: append 3s outro span", "editor", { step: 3 });
+        rev3Id = r3.id;
+        assert.equal(f1.getHeadRevisionId(), rev3Id);
+        assert.equal(r3.parent_id, rev2Id);
+
+        // Insert a true orphan blob (never referenced by live tables OR any revision)
+        orphanBlobSha = f1.putBlob(Buffer.alloc(4096, 0x42), "application/octet-stream");
+        assert.ok(f1.getBlob(orphanBlobSha) !== null);
+      } finally {
+        f1.close();
+      }
+
+      // Phase 2: Reopen from disk — headRevisionId MUST persist across process/handle close
+      const f2 = Cutfile.open(cutPath, { readOnly: false });
+      try {
+        assert.equal(f2.getHeadRevisionId(), rev3Id, "HEAD revision ID must persist across close/reopen");
+        expectRationalEq(resolveFilm(f2).duration, 9, 1, "reopened rev3 duration");
+
+        // Dump JSON before undo so we can verify dumpFilmToJson / loadFilmFromJson preserves all 3 revisions
+        const dumped = dumpFilmToJson(f2);
+        assert.ok(Array.isArray(dumped.revisions), "dumpFilmToJson must include revisions array");
+        assert.equal(dumped.revisions.length, 3, "dumpFilmToJson must preserve all 3 revisions");
+        assert.deepEqual(
+          dumped.revisions.map((r) => r.id),
+          [rev1Id, rev2Id, rev3Id]
+        );
+
+        const reloaded = loadFilmFromJson(reloadedPath, dumped);
+        try {
+          const reloadedRevs = reloaded.listRevisions();
+          assert.equal(reloadedRevs.length, 3, "loadFilmFromJson must restore all 3 revisions");
+          assert.deepEqual(
+            reloadedRevs.map((r) => r.id),
+            [rev3Id, rev2Id, rev1Id]
+          );
+          assert.equal(reloaded.getHeadRevisionId(), rev3Id, "reloaded HEAD must match rev3");
+          const reloadedUndo = reloaded.undoRevision();
+          assert.equal(reloadedUndo?.id, rev2Id, "undoRevision must work on JSON-reloaded .cut");
+          expectRationalEq(resolveFilm(reloaded).duration, 6, 1, "reloaded rev2 duration");
+        } finally {
+          reloaded.close();
+        }
+
+        // gcBlobs dryRun first: must identify only the 1 orphan blob and preserve live + rev1-only blobs
+        const dryGc = f2.gcBlobs({ dryRun: true });
+        assert.equal(dryGc.dryRun, true);
+        assert.equal(dryGc.totalBlobs, 3);
+        assert.equal(dryGc.referencedBlobs, 2);
+        assert.equal(dryGc.removedBlobs, 1);
+        assert.equal(dryGc.reclaimedBytes, 4096);
+        assert.ok(f2.getBlob(orphanBlobSha) !== null, "dryRun must not delete orphan blob");
+
+        // Real gcBlobs: reclaims orphan while keeping live (v2) AND historical revision (v1) blobs intact
+        const liveGc = f2.gcBlobs({ includeRevisions: true, vacuum: true });
+        assert.equal(liveGc.removedBlobs, 1);
+        assert.equal(liveGc.reclaimedBytes, 4096);
+        assert.equal(f2.getBlob(orphanBlobSha), null, "orphan blob must be reclaimed");
+        assert.ok(f2.getBlob(liveBlobSha) !== null, "live blob must be preserved");
+        assert.ok(f2.getBlob(rev1OnlyBlobSha) !== null, "revision-referenced blob must be preserved");
+
+        // Multi-step undoRevision(): rev3 -> rev2 -> rev1
+        const step1 = f2.undoRevision();
+        assert.ok(step1 !== null);
+        assert.equal(step1.id, rev2Id);
+        assert.equal(f2.getHeadRevisionId(), rev2Id);
+        const plan2 = resolveFilm(f2);
+        expectRationalEq(plan2.duration, 6, 1, "after 1st undo -> rev2 (6s)");
+        assert.equal(plan2.spans.length, 1);
+        assert.equal(plan2.spans[0].take_id, "t2");
+
+        const step2 = f2.undoRevision();
+        assert.ok(step2 !== null);
+        assert.equal(step2.id, rev1Id);
+        assert.equal(f2.getHeadRevisionId(), rev1Id);
+        const plan1 = resolveFilm(f2);
+        expectRationalEq(plan1.duration, 4, 1, "after 2nd undo -> rev1 (4s)");
+        assert.equal(plan1.spans[0].take_id, "t1");
+        assert.equal(f2.getAsset("gfx_title")?.blob_sha256, rev1OnlyBlobSha);
+        assert.ok(f2.getBlob(rev1OnlyBlobSha) !== null, "rev1 blob still readable after gcBlobs + undo");
+
+        // At root revision, another undoRevision() returns null
+        assert.equal(f2.undoRevision(), null);
+      } finally {
+        f2.close();
+      }
+
+      // Phase 3: Reopen again to verify post-undo HEAD (rev1) persisted to disk
+      const f3 = Cutfile.open(cutPath, { readOnly: true });
+      try {
+        assert.equal(f3.getHeadRevisionId(), rev1Id, "post-undo HEAD rev1 must persist across reopen");
+      } finally {
+        f3.close();
+      }
+
+      return `3 persistent revisions, multi-step undo (rev3->rev2->rev1), gcBlobs (4096B reclaimed), dump/load verified`;
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8. Doctor, NLE Exporters (OTIO / FCPXML / SRT) & Declarative Authoring SDK
+// ---------------------------------------------------------------------------
+
+suite("8. Doctor, NLE Exporters (OTIO / FCPXML / SRT) & Declarative Authoring SDK", () => {
+  test("diagnoseCutfile catches missing asset, missing fallback, missing renderFrame & gcCutfile reclaims orphans", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "cutfile_doctor_test_"));
+    const cutPath = join(tmpDir, "sick_film.cut");
+    const file = Cutfile.create(cutPath, makeDefaultFilm("doctor_test", "seq_root"));
+
+    try {
+      // 1. Missing external media asset
+      file.putAsset({
+        id: "cam_missing",
+        kind: "av",
+        uri: "media/does_not_exist.mp4",
+        width: 1920,
+        height: 1080,
+        fps: { num: 24000, den: 1001 },
+        duration: { num: 10, den: 1 },
+      });
+      file.putEvent({
+        id: "ev_word_1",
+        asset_id: "cam_missing",
+        kind: "word",
+        in: { num: 1, den: 1 },
+        out: { num: 2, den: 1 },
+        label: "hello",
+      });
+
+      // 2. HTML code asset missing renderFrame & transparent background
+      const badHtmlSha = file.putBlob("<html><body><h1>Static Broken Graphic</h1></body></html>", "text/html");
+      file.putAsset({
+        id: "code_bad",
+        kind: "code",
+        blob_sha256: badHtmlSha,
+        sha256: badHtmlSha,
+        engine: "html_canvas",
+      });
+
+      // 3. Timeline span + event-anchored overlay missing start_fallback_offset
+      file.putSpan("s_main", "t1");
+      file.putTake("s_main", "t1", new RationalTime(5, 1), [
+        { id: "n_cam", kind: "media", asset_id: "cam_missing", in: { num: 0, den: 1 }, out: { num: 5, den: 1 } },
+      ]);
+      file.appendSequenceItem("seq_root", "span", "s_main");
+      file.putOverlay({
+        id: "ov_no_fallback",
+        layer: 20,
+        start_ref_span_id: "s_main",
+        start_event_id: "ev_word_1",
+        start_offset: { num: 0, den: 1 },
+        start_fallback_offset: null,
+        duration: { num: 2, den: 1 },
+        node: { id: "n_code_bad", kind: "code", layer: 20, asset_id: "code_bad" },
+      });
+
+      // 4. Orphaned blob
+      const orphanSha = file.putBlob(Buffer.alloc(2048, 0x7a), "application/octet-stream");
+
+      const report = diagnoseCutfile(file, { baseDir: tmpDir });
+      assert.equal(report.ok, false, "Missing media asset must make doctor report ok=false");
+      const codes = new Set(report.issues.map((i) => i.code));
+      assert.ok(codes.has("ASSET_MISSING"), "Doctor must flag ASSET_MISSING");
+      assert.ok(codes.has("CODE_MISSING_RENDER_FRAME"), "Doctor must flag CODE_MISSING_RENDER_FRAME");
+      assert.ok(codes.has("CODE_MISSING_TRANSPARENT_BG"), "Doctor must flag CODE_MISSING_TRANSPARENT_BG");
+      assert.ok(codes.has("OVERLAY_MISSING_FALLBACK"), "Doctor must flag OVERLAY_MISSING_FALLBACK");
+      assert.ok(codes.has("ORPHANED_BLOBS"), "Doctor must flag ORPHANED_BLOBS");
+      assert.equal(report.stats.orphanedBlobs, 1);
+      assert.equal(report.stats.orphanedBytes, 2048);
+
+      // gcCutfile reclaims the orphan blob
+      const gcRes = gcCutfile(file, { vacuum: true });
+      assert.equal(gcRes.removedBlobs, 1);
+      assert.equal(gcRes.reclaimedBlobBytes, 2048);
+      assert.equal(file.getBlob(orphanSha), null);
+
+      const postGcReport = diagnoseCutfile(file, { baseDir: tmpDir });
+      assert.equal(postGcReport.stats.orphanedBlobs, 0);
+      assert.equal(postGcReport.issues.some((i) => i.code === "ORPHANED_BLOBS"), false);
+
+      return `caught ${codes.size} issue codes + gcCutfile reclaimed ${gcRes.reclaimedBlobBytes}B`;
+    } finally {
+      file.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("exportOtio, exportFcpxml & exportSrt emit exact rational timings and subtitle cues", () => {
+    const file = Cutfile.create(":memory:", makeDefaultFilm("export_test", "seq_root"));
+    try {
+      file.putAsset({
+        id: "cam_a",
+        kind: "av",
+        uri: "media/interview.mp4",
+        width: 1920,
+        height: 1080,
+        fps: { num: 24000, den: 1001 },
+        sample_rate: 48000,
+        channels: 2,
+        duration: { num: 60, den: 1 },
+      });
+      file.putAsset({
+        id: "broll_1",
+        kind: "video",
+        uri: "media/broll.mp4",
+        width: 1920,
+        height: 1080,
+        fps: { num: 24000, den: 1001 },
+        duration: { num: 20, den: 1 },
+      });
+
+      // Exact frame-aligned duration at 24000/1001: 48 frames = 48 * 1001 / 24000 = 1001/500 s
+      const dur48Frames = new RationalTime(48 * 1001, 24000);
+      file.putSpan("s1", "t1");
+      file.putTake("s1", "t1", dur48Frames, [
+        { id: "n_cam_1", kind: "media", asset_id: "cam_a", in: { num: 0, den: 1 }, out: dur48Frames.toObject() },
+      ]);
+      file.appendSequenceItem("seq_root", "span", "s1");
+
+      // Add a 24-frame B-roll overlay starting at 12 frames
+      file.putOverlay({
+        id: "ov_broll",
+        layer: 10,
+        start_ref_span_id: "s1",
+        start_edge: "start",
+        start_offset: { num: 12 * 1001, den: 24000 },
+        duration: { num: 24 * 1001, den: 24000 },
+        node: {
+          id: "n_broll_1",
+          kind: "media",
+          layer: 10,
+          asset_id: "broll_1",
+          in: { num: 0, den: 1 },
+          out: { num: 24 * 1001, den: 24000 },
+        },
+      });
+
+      // Caption event on cam_a
+      file.putEvent({
+        id: "ev_cap_1",
+        asset_id: "cam_a",
+        kind: "caption",
+        in: { num: 1, den: 2 },
+        out: { num: 3, den: 2 },
+        label: "Exact rational timelines never drift.",
+      });
+
+      const plan = resolveFilm(file);
+
+      // 1. OTIO JSON
+      const otioRaw = exportOtio(file, plan);
+      const otio = JSON.parse(otioRaw);
+      assert.equal(otio.OTIO_SCHEMA, "Timeline.1");
+      const videoTrack = otio.tracks.children.find((t: { kind: string }) => t.kind === "Video");
+      const audioTrack = otio.tracks.children.find((t: { kind: string }) => t.kind === "Audio");
+      assert.ok(videoTrack, "OTIO must contain a Video track");
+      assert.ok(audioTrack, "OTIO must contain an Audio track");
+      const vClip = videoTrack.children[0];
+      assert.equal(vClip.OTIO_SCHEMA, "Clip.2");
+      assert.equal(vClip.source_range.duration.value, 48, "OTIO V1 clip duration must be exact 48 frames");
+      assert.ok(
+        Math.abs(vClip.source_range.duration.rate - 24000 / 1001) < 1e-9,
+        "OTIO V1 rate must be 24000/1001"
+      );
+      assert.equal(audioTrack.children[0].source_range.duration.rate, 48000, "OTIO A1 rate must be 48000 Hz");
+
+      // 2. FCPXML 1.10
+      const fcpxml = exportFcpxml(file, plan);
+      assert.ok(fcpxml.includes('<fcpxml version="1.10">'), "FCPXML must declare version 1.10");
+      assert.ok(fcpxml.includes('frameDuration="1001/24000s"'), "FCPXML must emit exact 1001/24000s frameDuration");
+      assert.ok(fcpxml.includes('duration="1001/500s"') || fcpxml.includes('duration="48048/24000s"'), "FCPXML must emit exact rational duration");
+
+      // 3. SRT
+      const srt = exportSrt(file, plan);
+      assert.ok(srt.includes("00:00:00,500 --> 00:00:01,500"), `SRT must emit exact cue timing; got:\n${srt}`);
+      assert.ok(srt.includes("Exact rational timelines never drift."), "SRT must emit caption text");
+
+      return `OTIO (48f @ 24000/1001, A1 48kHz), FCPXML 1.10 (1001/24000s), SRT cue verified`;
+    } finally {
+      file.close();
+    }
+  });
+
+  test("applyEditPatch atomic commit and full rollback on invalid op", () => {
+    const file = Cutfile.create(":memory:", makeDefaultFilm("author_patch_test", "seq_root"));
+    try {
+      const validHtml = `<!doctype html><html><body style="background:transparent"><script>
+        window.renderFrame = function(t, duration, params) { document.body.dataset.t = String(t); };
+      </script></body></html>`;
+
+      // Atomic multi-op patch commit
+      const patchRes = applyEditPatch(file, {
+        description: "Build 2-beat film with graphic",
+        commitMessage: "atomic patch v1",
+        author: "agent",
+        ops: [
+          {
+            op: "add_beat",
+            spanId: "s_intro",
+            takeId: "t1",
+            duration: [3, 1],
+            card: { text: "INTRO" },
+          },
+          {
+            op: "add_beat",
+            spanId: "s_body",
+            takeId: "t1",
+            duration: [4, 1],
+            card: { text: "BODY" },
+          },
+          {
+            op: "add_take",
+            spanId: "s_body",
+            takeId: "t2",
+            duration: [5, 1],
+            card: { text: "BODY ALT" },
+            activate: true,
+          },
+          {
+            op: "add_code_overlay",
+            overlayId: "ov_lower_third",
+            spanId: "s_intro",
+            offset: [1, 2],
+            duration: [2, 1],
+            html: validHtml,
+          },
+        ],
+      });
+
+      assert.equal(patchRes.applied, 4);
+      assert.ok(patchRes.revision, "commitMessage must create a revision");
+      const planAfterCommit = resolveFilm(file);
+      expectRationalEq(planAfterCommit.duration, 8, 1, "3s intro + 5s body t2 = 8s");
+      assert.equal(planAfterCommit.spans.length, 2);
+      assert.equal(planAfterCommit.overlays.length, 1);
+
+      const revCountBefore = file.listRevisions().length;
+
+      // Invalid patch: op 0 creates a new beat, op 1 references a nonexistent span -> MUST roll back op 0 completely
+      assert.throws(() => {
+        applyEditPatch(file, {
+          commitMessage: "should never commit",
+          ops: [
+            {
+              op: "add_beat",
+              spanId: "s_should_rollback",
+              takeId: "t1",
+              duration: [10, 1],
+              card: { text: "ROLLBACK ME" },
+            },
+            {
+              op: "set_active_take",
+              spanId: "span_does_not_exist",
+              takeId: "t99",
+            },
+          ],
+        });
+      });
+
+      const planAfterRollback = resolveFilm(file);
+      assert.equal(planAfterRollback.spans.length, 2, "Rolled-back beat must not persist");
+      assert.equal(
+        planAfterRollback.spans.some((s) => s.span_id === "s_should_rollback"),
+        false
+      );
+      expectRationalEq(planAfterRollback.duration, 8, 1, "Duration must remain 8s after rollback");
+      assert.equal(file.listRevisions().length, revCountBefore, "Failed patch must not commit a revision");
+
+      // Also verify direct addCodeOverlay rejects HTML missing window.renderFrame
+      assert.throws(() => {
+        addCodeOverlay(file, {
+          overlayId: "ov_invalid_html",
+          spanId: "s_intro",
+          duration: [1, 1],
+          html: "<html><body>No renderFrame here</body></html>",
+        });
+      });
+
+      // Sanity check standalone addBeat helper
+      addBeat(file, { spanId: "s_outro", takeId: "t1", duration: [2, 1], card: { text: "OUTRO" } });
+      expectRationalEq(resolveFilm(file).duration, 10, 1, "After addBeat outro -> 10s");
+
+      return `4-op atomic commit, full rollback on op[1] failure, and renderFrame contract verified`;
+    } finally {
+      file.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 9. Audio Retiming, BS.1770 LUFS Normalization & Blender Trust Gate
+// ---------------------------------------------------------------------------
+
+suite("9. Audio Retiming, BS.1770 LUFS Normalization & Blender Trust Gate", () => {
+  test("compileAudioInRam with rate=2/1 and normalizeLufs=true hits -14.0 LUFS", () => {
+    const file = Cutfile.create(":memory:", {
+      ...makeDefaultFilm("audio_retime_lufs", "seq_root"),
+      sample_rate: 48000,
+      channels: 2,
+      target_lufs: -14.0,
+    });
+
+    try {
+      // Synthesize a 4.0-second 440 Hz stereo sine wave at quiet amplitude (0.04 -> ~-28 LUFS)
+      const sr = 48000;
+      const ch = 2;
+      const srcSec = 4;
+      const srcFrames = sr * srcSec;
+      const srcPcm = new Float32Array(srcFrames * ch);
+      const amp = 0.04;
+      for (let f = 0; f < srcFrames; f++) {
+        const s = Math.sin((2 * Math.PI * 440 * f) / sr) * amp;
+        srcPcm[f * ch] = s;
+        srcPcm[f * ch + 1] = s;
+      }
+      const wavBuf = encodeWav16(srcPcm, sr, ch);
+      const wavSha = file.putBlob(wavBuf, "audio/wav");
+
+      file.putAsset({
+        id: "tone_440",
+        kind: "audio",
+        blob_sha256: wavSha,
+        sha256: wavSha,
+        sample_rate: sr,
+        channels: ch,
+        duration: { num: srcSec, den: 1 },
+      });
+
+      // Place 4s source into a 2s timeline span at rate=2/1 -> pitch shifts from 440Hz to 880Hz
+      file.putSpan("s_tone", "t1");
+      file.putTake("s_tone", "t1", new RationalTime(2, 1), [
+        {
+          id: "n_tone_2x",
+          kind: "media",
+          asset_id: "tone_440",
+          in: { num: 0, den: 1 },
+          out: { num: 4, den: 1 },
+          rate: { num: 2, den: 1 },
+        },
+      ]);
+      file.appendSequenceItem("seq_root", "span", "s_tone");
+
+      const plan = resolveFilm(file);
+
+      // Unnormalized pass: verify retiming frequency doubled (440 Hz -> ~880 Hz) and loudness is quiet
+      const rawOut = compileAudioInRam(file, plan, { normalizeLufs: false });
+      assert.equal(rawOut.totalFrames, 2 * sr, "Output must be exactly 2.0s (96,000 frames)");
+      assert.ok(rawOut.measuredLufs < -22, `Expected unnormalized tone < -22 LUFS, got ${rawOut.measuredLufs.toFixed(2)}`);
+
+      // Decode 16-bit PCM (skip 44-byte WAV header) and count rising zero-crossings in [0.5s .. 1.5s]
+      const decodeWav16Pcm = (buf: Buffer): Float32Array => {
+        const sampleCount = (buf.byteLength - 44) / 2;
+        const out = new Float32Array(sampleCount);
+        for (let i = 0; i < sampleCount; i++) {
+          out[i] = buf.readInt16LE(44 + i * 2) / 32768;
+        }
+        return out;
+      };
+
+      const rawPcm = decodeWav16Pcm(rawOut.wavBuffer);
+      let risingCrossings = 0;
+      const startF = Math.floor(0.5 * sr);
+      const endF = Math.floor(1.5 * sr);
+      for (let f = startF + 1; f < endF; f++) {
+        const prev = rawPcm[(f - 1) * ch];
+        const curr = rawPcm[f * ch];
+        if (prev <= 0 && curr > 0) risingCrossings++;
+      }
+      assert.ok(
+        Math.abs(risingCrossings - 880) <= 5,
+        `Expected ~880 Hz after 2x retiming of 440 Hz sine, measured ${risingCrossings} Hz`
+      );
+
+      // Normalized pass: must hit target_lufs = -14.0 LUFS
+      const normOut = compileAudioInRam(file, plan, { normalizeLufs: true });
+      assert.ok(
+        Math.abs(normOut.measuredLufs - -14.0) <= 0.2,
+        `Expected normalized loudness ~ -14.0 LUFS, got ${normOut.measuredLufs.toFixed(3)} LUFS`
+      );
+
+      const normPcm = decodeWav16Pcm(normOut.wavBuffer);
+      const remeasuredLufs = measureIntegratedLufs(normPcm, sr, ch);
+      assert.ok(
+        Math.abs(remeasuredLufs - -14.0) <= 0.3,
+        `Re-measured WAV loudness must be ~ -14.0 LUFS, got ${remeasuredLufs.toFixed(3)} LUFS`
+      );
+
+      return `rate=2/1 (${risingCrossings}Hz from 440Hz), unnorm=${rawOut.measuredLufs.toFixed(2)} LUFS -> norm=${normOut.measuredLufs.toFixed(2)} LUFS (wav=${remeasuredLufs.toFixed(2)})`;
+    } finally {
+      file.close();
+    }
+  });
+
+  test("renderBlenderNode rejects untrusted execution with requireTrust=true and succeeds with trust=true", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "cutfile_blender_trust_test_"));
+    const cutPath = join(tmpDir, "trust_gate.cut");
+    const sentinelPath = join(tmpDir, "blender_executed.sentinel");
+    const prevTrustEnv = process.env.CUTFILE_TRUST_SCRIPTS;
+    delete process.env.CUTFILE_TRUST_SCRIPTS;
+
+    const file = Cutfile.create(cutPath, makeDefaultFilm("blender_trust", "seq_root"));
+    try {
+      embedBlenderRecipe(file, {
+        id: "SCENE_TRUST",
+        name: "Trust Gate Test",
+        script: "import bpy\ndef build_scene(ctx):\n    pass\n",
+        transparent: true,
+      });
+      file.putSpan("s1", "t1");
+      file.putTake("s1", "t1", new RationalTime(1, 2), [
+        { id: "n_bg", kind: "card", params: { text: "BG" } },
+      ]);
+      file.appendSequenceItem("seq_root", "span", "s1");
+      file.putOverlay({
+        id: "ov_3d",
+        layer: 10,
+        start_ref_span_id: "s1",
+        start_edge: "start",
+        start_offset: { num: 0, den: 1 },
+        duration: { num: 1, den: 4 },
+        node: { id: "n_3d_trust", kind: "3d", layer: 10, asset_id: "SCENE_TRUST" },
+      });
+
+      const mockBlender = join(tmpDir, "mock_blender_trust.sh");
+      writeFileSync(
+        mockBlender,
+        `#!/bin/sh
+set -e
+echo "EXECUTED" > "${sentinelPath}"
+OUT_DIR=$(python3 -c 'import json,os; print(json.load(open(os.environ["CUTFILE_CONTEXT_PATH"]))["out_dir"])')
+mkdir -p "$OUT_DIR"
+ffmpeg -y -loglevel error -f lavfi -i "color=c=0x22C55E@0.8:s=160x90:r=24:d=0.1,format=rgba" -frames:v 2 "$OUT_DIR/frame_%04d.png"
+`,
+        "utf8"
+      );
+      chmodSync(mockBlender, 0o755);
+
+      const plan = resolveFilm(file);
+
+      // 1. Untrusted with requireTrust: true -> MUST reject with zero execution
+      assert.throws(
+        () =>
+          renderBlenderNode(file, plan, "n_3d_trust", {
+            profile: "proxy",
+            blenderBin: mockBlender,
+            requireTrust: true,
+          }),
+        /untrusted|--trust/i
+      );
+      assert.equal(existsSync(sentinelPath), false, "Mock Blender MUST NOT execute when requireTrust=true and untrusted");
+
+      // 2. Explicit trust: false -> MUST also reject with zero execution
+      assert.throws(
+        () =>
+          renderBlenderNode(file, plan, "n_3d_trust", {
+            profile: "proxy",
+            blenderBin: mockBlender,
+            trust: false,
+          }),
+        /blocked|--trust/i
+      );
+      assert.equal(existsSync(sentinelPath), false, "Mock Blender MUST NOT execute when trust=false");
+
+      // 3. Explicit trust: true with requireTrust: true -> MUST succeed
+      const res = renderBlenderNode(file, plan, "n_3d_trust", {
+        profile: "proxy",
+        blenderBin: mockBlender,
+        requireTrust: true,
+        trust: true,
+      });
+      assert.equal(existsSync(sentinelPath), true, "Mock Blender should execute when trust=true");
+      assert.equal(existsSync(res.outputPath), true);
+      assert.equal(res.lock?.blob_sha256, null);
+
+      return `blocked untrusted (0 execs), allowed trust=true -> ${res.cachedUri}`;
+    } finally {
+      if (prevTrustEnv !== undefined) {
+        process.env.CUTFILE_TRUST_SCRIPTS = prevTrustEnv;
+      } else {
+        delete process.env.CUTFILE_TRUST_SCRIPTS;
+      }
       file.close();
       rmSync(tmpDir, { recursive: true, force: true });
     }

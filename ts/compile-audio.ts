@@ -1,5 +1,17 @@
 import { execFileSync } from "node:child_process";
-import { closeSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve as pathResolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { RationalTime } from "./rational.ts";
@@ -176,50 +188,204 @@ function resampleInterleaved(
   return out;
 }
 
-/** Read only the needed byte slice from a WAV file on disk or an embedded blob. */
+function isRiffWave(buf: Uint8Array): boolean {
+  return (
+    buf.byteLength >= 12 &&
+    buf[0] === 0x52 && // R
+    buf[1] === 0x49 && // I
+    buf[2] === 0x46 && // F
+    buf[3] === 0x46 && // F
+    buf[8] === 0x57 && // W
+    buf[9] === 0x41 && // A
+    buf[10] === 0x56 && // V
+    buf[11] === 0x45 // E
+  );
+}
+
+function getAudioCacheDir(): string {
+  return process.env.CUTFILE_AUDIO_CACHE_DIR?.trim() || join(homedir(), ".cache", "cutfile-audio-cache");
+}
+
+function ensureCachedWavForFile(fullPath: string): string {
+  const st = statSync(fullPath);
+  const key = createHash("sha256")
+    .update(`${fullPath}|${st.size}|${st.mtimeMs}|v1`)
+    .digest("hex")
+    .slice(0, 20);
+  const cacheDir = getAudioCacheDir();
+  const cachedPath = join(cacheDir, `${key}.wav`);
+  if (existsSync(cachedPath)) {
+    return cachedPath;
+  }
+
+  mkdirSync(cacheDir, { recursive: true });
+  const tmpPath = join(cacheDir, `${key}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp.wav`);
+  try {
+    execFileSync(
+      "ffmpeg",
+      ["-y", "-loglevel", "error", "-i", fullPath, "-vn", "-acodec", "pcm_s16le", "-ar", "48000", "-ac", "2", tmpPath],
+      { stdio: "pipe" }
+    );
+    try {
+      renameSync(tmpPath, cachedPath);
+    } catch (renameErr) {
+      if (!existsSync(cachedPath)) {
+        throw renameErr;
+      }
+      rmSync(tmpPath, { force: true });
+    }
+  } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  }
+  return cachedPath;
+}
+
+function ensureCachedWavForBlob(data: Uint8Array): string {
+  const key = createHash("sha256")
+    .update(data)
+    .update("|blob|v1")
+    .digest("hex")
+    .slice(0, 20);
+  const cacheDir = getAudioCacheDir();
+  const cachedPath = join(cacheDir, `blob-${key}.wav`);
+  if (existsSync(cachedPath)) {
+    return cachedPath;
+  }
+
+  mkdirSync(cacheDir, { recursive: true });
+  const nonce = `${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
+  const tmpIn = join(cacheDir, `blob-${key}.${nonce}.in.bin`);
+  const tmpOut = join(cacheDir, `blob-${key}.${nonce}.tmp.wav`);
+  try {
+    writeFileSync(tmpIn, data);
+    execFileSync(
+      "ffmpeg",
+      ["-y", "-loglevel", "error", "-i", tmpIn, "-vn", "-acodec", "pcm_s16le", "-ar", "48000", "-ac", "2", tmpOut],
+      { stdio: "pipe" }
+    );
+    try {
+      renameSync(tmpOut, cachedPath);
+    } catch (renameErr) {
+      if (!existsSync(cachedPath)) {
+        throw renameErr;
+      }
+      rmSync(tmpOut, { force: true });
+    }
+  } catch (err) {
+    try {
+      rmSync(tmpOut, { force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  } finally {
+    try {
+      rmSync(tmpIn, { force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+  }
+  return cachedPath;
+}
+
+function readWavSliceFromFile(
+  filePath: string,
+  inTime: RationalTime,
+  sourceDuration: RationalTime
+): { header: WavHeader; sliceBytes: Uint8Array; readFrames: number } {
+  const fd = openSync(filePath, "r");
+  try {
+    const headBuf = Buffer.alloc(4096);
+    const headRead = readSync(fd, headBuf, 0, headBuf.length, 0);
+    const header = parseWavHeader(headBuf.subarray(0, headRead));
+    const startFrame = Math.max(0, inTime.toSamples(header.sampleRate));
+    const neededFrames = Math.max(0, sourceDuration.toSamples(header.sampleRate));
+    const readFrames = Math.max(0, Math.min(neededFrames, header.totalFrames - startFrame));
+    const byteCount = readFrames * header.blockAlign;
+    const sliceBytes = Buffer.alloc(byteCount);
+    if (byteCount > 0) {
+      readSync(fd, sliceBytes, 0, byteCount, header.dataOffset + startFrame * header.blockAlign);
+    }
+    return { header, sliceBytes, readFrames };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Read only the needed byte slice from a WAV file on disk, non-WAV media (via transient cache), or an embedded blob. */
 function readWavRange(
   source: { type: "blob"; data: Uint8Array } | { type: "file"; path: string },
   inTime: RationalTime,
   duration: RationalTime,
   outSampleRate: number,
-  outChannels: number
+  outChannels: number,
+  rate: RationalTime = RationalTime.ONE
 ): Float32Array {
   const outFrames = Math.max(0, duration.toSamples(outSampleRate));
   if (outFrames === 0) return new Float32Array(0);
+  if (rate.lte(RationalTime.ZERO)) return new Float32Array(outFrames * outChannels);
+
+  const isRetimed = !rate.eq(RationalTime.ONE);
+  const sourceDuration = isRetimed ? duration.mul(rate) : duration;
 
   let header: WavHeader;
   let sliceBytes: Uint8Array;
   let readFrames: number;
 
   if (source.type === "blob") {
-    header = parseWavHeader(source.data);
-    const startFrame = Math.max(0, inTime.toSamples(header.sampleRate));
-    const neededFrames = Math.max(0, duration.toSamples(header.sampleRate));
-    readFrames = Math.max(0, Math.min(neededFrames, header.totalFrames - startFrame));
-    const startByte = header.dataOffset + startFrame * header.blockAlign;
-    const endByte = startByte + readFrames * header.blockAlign;
-    sliceBytes = source.data.subarray(startByte, endByte);
+    if (isRiffWave(source.data)) {
+      header = parseWavHeader(source.data);
+      const startFrame = Math.max(0, inTime.toSamples(header.sampleRate));
+      const neededFrames = Math.max(0, sourceDuration.toSamples(header.sampleRate));
+      readFrames = Math.max(0, Math.min(neededFrames, header.totalFrames - startFrame));
+      const startByte = header.dataOffset + startFrame * header.blockAlign;
+      const endByte = startByte + readFrames * header.blockAlign;
+      sliceBytes = source.data.subarray(startByte, endByte);
+    } else {
+      const cachedWav = ensureCachedWavForBlob(source.data);
+      ({ header, sliceBytes, readFrames } = readWavSliceFromFile(cachedWav, inTime, sourceDuration));
+    }
   } else {
+    let needsTranscode = false;
     const fd = openSync(source.path, "r");
     try {
       const headBuf = Buffer.alloc(4096);
       const headRead = readSync(fd, headBuf, 0, headBuf.length, 0);
-      header = parseWavHeader(headBuf.subarray(0, headRead));
-      const startFrame = Math.max(0, inTime.toSamples(header.sampleRate));
-      const neededFrames = Math.max(0, duration.toSamples(header.sampleRate));
-      readFrames = Math.max(0, Math.min(neededFrames, header.totalFrames - startFrame));
-      const byteCount = readFrames * header.blockAlign;
-      sliceBytes = Buffer.alloc(byteCount);
-      if (byteCount > 0) {
-        readSync(fd, sliceBytes, 0, byteCount, header.dataOffset + startFrame * header.blockAlign);
+      if (isRiffWave(headBuf.subarray(0, headRead))) {
+        header = parseWavHeader(headBuf.subarray(0, headRead));
+        const startFrame = Math.max(0, inTime.toSamples(header.sampleRate));
+        const neededFrames = Math.max(0, sourceDuration.toSamples(header.sampleRate));
+        readFrames = Math.max(0, Math.min(neededFrames, header.totalFrames - startFrame));
+        const byteCount = readFrames * header.blockAlign;
+        sliceBytes = Buffer.alloc(byteCount);
+        if (byteCount > 0) {
+          readSync(fd, sliceBytes, 0, byteCount, header.dataOffset + startFrame * header.blockAlign);
+        }
+      } else {
+        needsTranscode = true;
+        // Assigned below after closing fd
+        header = null as unknown as WavHeader;
+        sliceBytes = new Uint8Array(0);
+        readFrames = 0;
       }
     } finally {
       closeSync(fd);
     }
+
+    if (needsTranscode) {
+      const cachedWav = ensureCachedWavForFile(source.path);
+      ({ header, sliceBytes, readFrames } = readWavSliceFromFile(cachedWav, inTime, sourceDuration));
+    }
   }
 
   const decoded = decodePcmSliceToInterleavedFloat(sliceBytes, header, readFrames, outChannels);
-  return resampleInterleaved(decoded, header.sampleRate, outSampleRate, outFrames, outChannels);
+  const effectiveInRate = isRetimed ? header.sampleRate * rate.toSeconds() : header.sampleRate;
+  return resampleInterleaved(decoded, effectiveInRate, outSampleRate, outFrames, outChannels);
 }
 
 /** Deterministic subtle room-tone generator for `card` nodes (no jarring dead silence). */
@@ -289,11 +455,168 @@ function parseParamRational(val: unknown, fallback: RationalTime): RationalTime 
   return fallback;
 }
 
+function getKWeightingCoeffs(sampleRate: number): {
+  s1: { b0: number; b1: number; b2: number; a1: number; a2: number };
+  s2: { b0: number; b1: number; b2: number; a1: number; a2: number };
+} {
+  // ITU-R BS.1770-4 Stage 1 (head-related high-shelf) & Stage 2 (RLB high-pass)
+  const f0_1 = 1681.974450955533;
+  const G = 3.999843853973347;
+  const Q1 = 0.7071752369554196;
+  const K1 = Math.tan((Math.PI * f0_1) / sampleRate);
+  const Vh = Math.pow(10, G / 20);
+  const Vb = Math.pow(Vh, 0.4996667741545416);
+  const a0_1 = 1 + K1 / Q1 + K1 * K1;
+
+  const f0_2 = 38.13547087602444;
+  const Q2 = 0.5003270373238773;
+  const K2 = Math.tan((Math.PI * f0_2) / sampleRate);
+  const a0_2 = 1 + K2 / Q2 + K2 * K2;
+
+  return {
+    s1: {
+      b0: (Vh + (Vb * K1) / Q1 + K1 * K1) / a0_1,
+      b1: (2 * (K1 * K1 - Vh)) / a0_1,
+      b2: (Vh - (Vb * K1) / Q1 + K1 * K1) / a0_1,
+      a1: (2 * (K1 * K1 - 1)) / a0_1,
+      a2: (1 - K1 / Q1 + K1 * K1) / a0_1,
+    },
+    s2: {
+      b0: 1.0,
+      b1: -2.0,
+      b2: 1.0,
+      a1: (2 * (K2 * K2 - 1)) / a0_2,
+      a2: (1 - K2 / Q2 + K2 * K2) / a0_2,
+    },
+  };
+}
+
+/**
+ * ITU-R BS.1770-4 K-weighted integrated loudness measurement (LUFS / LKFS)
+ * using 2-stage K-weighting biquad filters and 400ms overlapping gated blocks
+ * (absolute gate -70 LUFS, relative gate -10 LU). Returns -Infinity for silence.
+ */
+export function measureIntegratedLufs(pcm: Float32Array, sampleRate: number, channels: number): number {
+  if (channels <= 0 || sampleRate <= 0) return -Infinity;
+  const totalFrames = Math.floor(pcm.length / channels);
+  if (totalFrames === 0) return -Infinity;
+
+  const { s1, s2 } = getKWeightingCoeffs(sampleRate);
+
+  const weights = new Float64Array(channels);
+  for (let c = 0; c < channels; c++) {
+    if (channels === 6 && c === 3) {
+      weights[c] = 0.0; // LFE excluded in 5.1
+    } else if (
+      (channels === 4 && c >= 2) ||
+      (channels === 5 && c >= 3) ||
+      (channels >= 6 && (c === 4 || c === 5))
+    ) {
+      weights[c] = 1.4125375446227544; // +1.5 dB surround weighting
+    } else {
+      weights[c] = 1.0;
+    }
+  }
+
+  const s1z1 = new Float64Array(channels);
+  const s1z2 = new Float64Array(channels);
+  const s2z1 = new Float64Array(channels);
+  const s2z2 = new Float64Array(channels);
+
+  const hopFrames = Math.max(1, Math.round(0.1 * sampleRate));
+  const blockFrames = hopFrames * 4;
+  const numSubBlocks = Math.floor(totalFrames / hopFrames);
+  const subEnergies = new Float64Array(numSubBlocks);
+
+  let subIdx = 0;
+  let subCount = 0;
+  let subAcc = 0;
+  let totalEnergy = 0;
+
+  for (let f = 0; f < totalFrames; f++) {
+    const base = f * channels;
+    let frameEnergy = 0;
+
+    for (let c = 0; c < channels; c++) {
+      const w = weights[c];
+      if (w === 0) continue;
+
+      const x = pcm[base + c];
+      // Stage 1: high-shelf pre-filter (Direct Form II Transposed)
+      const y1 = s1.b0 * x + s1z1[c];
+      s1z1[c] = s1.b1 * x - s1.a1 * y1 + s1z2[c];
+      s1z2[c] = s1.b2 * x - s1.a2 * y1;
+
+      // Stage 2: RLB high-pass filter (Direct Form II Transposed)
+      const y2 = s2.b0 * y1 + s2z1[c];
+      s2z1[c] = s2.b1 * y1 - s2.a1 * y2 + s2z2[c];
+      s2z2[c] = s2.b2 * y1 - s2.a2 * y2;
+
+      frameEnergy += w * y2 * y2;
+    }
+
+    totalEnergy += frameEnergy;
+    if (subIdx < numSubBlocks) {
+      subAcc += frameEnergy;
+      subCount++;
+      if (subCount === hopFrames) {
+        subEnergies[subIdx++] = subAcc;
+        subAcc = 0;
+        subCount = 0;
+      }
+    }
+  }
+
+  // Compute 400ms overlapping block mean-square energies (75% overlap = 100ms hop)
+  const blockCount = numSubBlocks >= 4 ? numSubBlocks - 3 : 1;
+  const blockZ = new Float64Array(blockCount);
+  if (numSubBlocks >= 4) {
+    for (let j = 0; j < blockCount; j++) {
+      blockZ[j] = (subEnergies[j] + subEnergies[j + 1] + subEnergies[j + 2] + subEnergies[j + 3]) / blockFrames;
+    }
+  } else {
+    blockZ[0] = totalEnergy / totalFrames;
+  }
+
+  // Step 1: Absolute gating at -70 LUFS
+  const absGateZ = Math.pow(10, (-70 + 0.691) / 10);
+  let absSumZ = 0;
+  let absCount = 0;
+  for (let j = 0; j < blockCount; j++) {
+    const z = blockZ[j];
+    if (z > absGateZ) {
+      absSumZ += z;
+      absCount++;
+    }
+  }
+  if (absCount === 0) return -Infinity;
+
+  // Step 2: Relative gating at -10 LU below absolute-gated loudness
+  const absMeanZ = absSumZ / absCount;
+  const relGateLufs = -0.691 + 10 * Math.log10(absMeanZ) - 10;
+  const relGateZ = Math.pow(10, (relGateLufs + 0.691) / 10);
+
+  let relSumZ = 0;
+  let relCount = 0;
+  for (let j = 0; j < blockCount; j++) {
+    const z = blockZ[j];
+    if (z > absGateZ && z > relGateZ) {
+      relSumZ += z;
+      relCount++;
+    }
+  }
+  if (relCount === 0) return -Infinity;
+
+  return -0.691 + 10 * Math.log10(relSumZ / relCount);
+}
+
 export interface AudioCompileOptions {
   /** Base directory for resolving relative external asset URIs (defaults to dirname of .cut file). */
   baseDir?: string;
   /** Optional output path (.wav written directly in RAM; .m4a encoded via ffmpeg). */
   outputPath?: string;
+  /** Optional BS.1770 loudness normalization toward plan.output.target_lufs (default false). */
+  normalizeLufs?: boolean;
 }
 
 export interface AudioCompileResult {
@@ -303,6 +626,7 @@ export interface AudioCompileResult {
   totalFrames: number;
   durationSeconds: number;
   ramCompileMs: number;
+  measuredLufs: number;
   outputPath?: string;
 }
 
@@ -336,16 +660,18 @@ export function compileAudioInRam(
       const asset = file.getAsset(node.asset_id);
       if (!asset || (asset.kind !== "audio" && asset.kind !== "av")) return null;
       const inTime = node.in ? RationalTime.from(node.in) : RationalTime.ZERO;
+      const rate = node.rate ? RationalTime.from(node.rate) : RationalTime.ONE;
+      if (rate.lte(RationalTime.ZERO)) return new Float32Array(frames * ch);
 
       if (asset.blob_sha256) {
         const blob = file.getBlob(asset.blob_sha256);
         if (blob) {
-          return readWavRange({ type: "blob", data: blob.data }, inTime, duration, sr, ch);
+          return readWavRange({ type: "blob", data: blob.data }, inTime, duration, sr, ch, rate);
         }
       }
       if (asset.uri) {
         const fullPath = resolveAssetPath(asset.uri, baseDir);
-        return readWavRange({ type: "file", path: fullPath }, inTime, duration, sr, ch);
+        return readWavRange({ type: "file", path: fullPath }, inTime, duration, sr, ch, rate);
       }
       return null;
     }
@@ -473,6 +799,20 @@ export function compileAudioInRam(
     }
   }
 
+  let measuredLufs = measureIntegratedLufs(masterMix, sr, ch);
+  if (
+    options.normalizeLufs === true &&
+    Number.isFinite(measuredLufs) &&
+    Number.isFinite(plan.output.target_lufs)
+  ) {
+    const deltaDb = Math.max(-24, Math.min(24, plan.output.target_lufs - measuredLufs));
+    const scale = Math.pow(10, deltaDb / 20);
+    for (let i = 0; i < masterMix.length; i++) {
+      masterMix[i] *= scale;
+    }
+    measuredLufs = measureIntegratedLufs(masterMix, sr, ch);
+  }
+
   const wavBuffer = encodeWav16(masterMix, sr, ch);
   const ramCompileMs = performance.now() - t0;
 
@@ -488,7 +828,7 @@ export function compileAudioInRam(
         );
       } finally {
         try {
-          execFileSync("rm", ["-f", tmpWav]);
+          rmSync(tmpWav, { force: true });
         } catch {
           // ignore cleanup failure
         }
@@ -505,6 +845,7 @@ export function compileAudioInRam(
     totalFrames,
     durationSeconds: totalFrames / sr,
     ramCompileMs,
+    measuredLufs,
     outputPath: options.outputPath,
   };
 }

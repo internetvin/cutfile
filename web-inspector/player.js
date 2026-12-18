@@ -7,13 +7,16 @@
     inspect: null,
     plan: null,
     baselineOverlayStarts: {}, // overlay_id -> default start seconds (to show live reflow delta!)
+    baselineNodeChoices: {}, // choice_node_id -> saved active_take_id
     takeOverrides: {},
     branchOverrides: {},
     nodeOverrides: {},
     segments: [],
     codeOverlays: [],
+    brollOverlays: [],
     words: [],
     revisions: [],
+    doctor: null,
     codeEnabled: true,
     playing: false,
     playhead: 0,
@@ -22,6 +25,8 @@
     preloadedSegIdx: -1,
     rafId: null,
     lastRafMs: 0,
+    refreshSeq: 0,
+    refreshAbortController: null,
     // RAM Audio audition player
     audioCtx: null,
     audioBuffer: null,
@@ -42,6 +47,146 @@
   function ratToSec(r) {
     if (!r || !Array.isArray(r) || r.length < 2 || !r[1]) return 0;
     return r[0] / r[1];
+  }
+
+  function parseRate(r) {
+    let val = 1;
+    if (typeof r === "number") val = r;
+    else if (Array.isArray(r) && r.length >= 2 && r[1]) val = r[0] / r[1];
+    else if (r && typeof r === "object" && typeof r.num === "number" && typeof r.den === "number" && r.den) {
+      val = r.num / r.den;
+    }
+    return Number.isFinite(val) && val > 0 ? val : 1;
+  }
+
+  function paramToSec(val) {
+    if (typeof val === "number" && Number.isFinite(val)) return Math.max(0, val);
+    if (Array.isArray(val) && val.length >= 2 && val[1]) return Math.max(0, val[0] / val[1]);
+    if (val && typeof val === "object" && typeof val.num === "number" && typeof val.den === "number" && val.den) {
+      return Math.max(0, val.num / val.den);
+    }
+    return 0;
+  }
+
+  function unwrapOverlayNode(node) {
+    if (!node) return null;
+    if (node.kind === "op") {
+      const opName = String(node.op_name || "");
+      const isVisualOp =
+        opName === "video.transform" ||
+        opName === "video.fade" ||
+        opName.startsWith("color.");
+      if (!isVisualOp) return null;
+      const inputs = Array.isArray(node.inputs) ? node.inputs : [];
+      for (const child of inputs) {
+        const inner = unwrapOverlayNode(child);
+        if (inner) {
+          inner.ops.push(node);
+          return inner;
+        }
+      }
+      return null;
+    }
+    return { node, ops: [] };
+  }
+
+  function extractOverlayOps(ops) {
+    let scale = 1;
+    let x = 0;
+    let y = 0;
+    let opacity = 1;
+    let crop = null;
+    let hasTransform = false;
+    const fadeOps = [];
+    const cssFilters = [];
+
+    for (const op of ops || []) {
+      const opName = String(op.op_name || "");
+      const p = op.params || {};
+      if (opName === "video.transform") {
+        hasTransform = true;
+        if (typeof p.scale === "number" && Number.isFinite(p.scale) && p.scale > 0) scale *= p.scale;
+        if (typeof p.x === "number" && Number.isFinite(p.x)) x += p.x;
+        if (typeof p.y === "number" && Number.isFinite(p.y)) y += p.y;
+        if (typeof p.opacity === "number" && Number.isFinite(p.opacity)) {
+          opacity *= Math.max(0, Math.min(1, p.opacity));
+        }
+        if (p.crop && typeof p.crop === "object") {
+          crop = p.crop;
+        }
+      } else if (opName === "video.fade") {
+        const fadeIn = paramToSec(p.in ?? p.fade_in ?? p.fadeIn ?? p.in_sec ?? 0);
+        const fadeOut = paramToSec(p.out ?? p.fade_out ?? p.fadeOut ?? p.out_sec ?? 0);
+        if (fadeIn > 0 || fadeOut > 0) {
+          fadeOps.push({ fadeIn, fadeOut });
+        }
+      } else if (opName === "color.grade") {
+        const b = typeof p.brightness === "number" ? p.brightness : typeof p.exposure === "number" ? p.exposure : 0;
+        const c = typeof p.contrast === "number" ? p.contrast : 1;
+        const s = typeof p.saturation === "number" ? p.saturation : 1;
+        if (b !== 0) cssFilters.push(`brightness(${Math.max(0, 1 + b).toFixed(3)})`);
+        if (c !== 1) cssFilters.push(`contrast(${Math.max(0, c).toFixed(3)})`);
+        if (s !== 1) cssFilters.push(`saturate(${Math.max(0, s).toFixed(3)})`);
+      }
+    }
+
+    return {
+      scale,
+      x,
+      y,
+      opacity,
+      crop,
+      hasTransform,
+      fadeOps,
+      cssFilter: cssFilters.join(" "),
+      hasVisualOps: hasTransform || fadeOps.length > 0 || cssFilters.length > 0,
+    };
+  }
+
+  function applyStaticOverlayOps(el, opsInfo) {
+    const outW = state.plan?.output?.width || 1920;
+    const outH = state.plan?.output?.height || 1080;
+    if (opsInfo.hasTransform) {
+      const txPct = (opsInfo.x / outW) * 100;
+      const tyPct = (opsInfo.y / outH) * 100;
+      el.style.transform = `translate(${txPct.toFixed(4)}%, ${tyPct.toFixed(4)}%) scale(${opsInfo.scale})`;
+      if (
+        opsInfo.crop &&
+        typeof opsInfo.crop.width === "number" &&
+        typeof opsInfo.crop.height === "number" &&
+        opsInfo.crop.width > 0 &&
+        opsInfo.crop.height > 0
+      ) {
+        const cx = Number(opsInfo.crop.x) || 0;
+        const cy = Number(opsInfo.crop.y) || 0;
+        const top = Math.max(0, (cy / outH) * 100);
+        const left = Math.max(0, (cx / outW) * 100);
+        const right = Math.max(0, 100 - ((cx + opsInfo.crop.width) / outW) * 100);
+        const bottom = Math.max(0, 100 - ((cy + opsInfo.crop.height) / outH) * 100);
+        el.style.clipPath = `inset(${top.toFixed(3)}% ${right.toFixed(3)}% ${bottom.toFixed(3)}% ${left.toFixed(3)}%)`;
+      }
+    }
+    if (opsInfo.cssFilter) {
+      el.style.filter = opsInfo.cssFilter;
+    }
+  }
+
+  function computeOverlayOpacity(ov, t) {
+    let alpha = ov.opacity;
+    const localT = Math.max(0, t - ov.start);
+    const dur = Math.max(0, ov.duration);
+    for (const f of ov.fadeOps || []) {
+      if (f.fadeIn > 0 && localT < f.fadeIn) {
+        alpha *= Math.max(0, Math.min(1, localT / f.fadeIn));
+      }
+      if (f.fadeOut > 0 && dur > 0) {
+        const remaining = dur - localT;
+        if (remaining < f.fadeOut) {
+          alpha *= Math.max(0, Math.min(1, remaining / f.fadeOut));
+        }
+      }
+    }
+    return Math.max(0, Math.min(1, alpha));
   }
 
   function fmtTc(sec) {
@@ -93,28 +238,50 @@
     return (state.inspect?.overlays_spec || []).find((o) => o.id === overlayId) || null;
   }
 
+  function findVisualLeaf(node) {
+    if (!node) return null;
+    if (node.kind === "media" && node.asset_id) {
+      const asset = findAsset(node.asset_id);
+      if (asset && (asset.kind === "video" || asset.kind === "av")) {
+        return { kind: "video", node };
+      }
+      return null;
+    }
+    if (node.kind === "card") {
+      return { kind: "card", node };
+    }
+    if (node.kind === "op" && Array.isArray(node.inputs)) {
+      for (const child of node.inputs) {
+        const inner = findVisualLeaf(child);
+        if (inner) return inner;
+      }
+    }
+    return null;
+  }
+
   function extractVisualSegment(span) {
     const start = ratToSec(span.start);
     const end = ratToSec(span.end);
     const duration = ratToSec(span.duration);
-    for (const n of span.nodes || []) {
-      if (n.kind === "media" && n.asset_id) {
-        const asset = findAsset(n.asset_id);
-        if (asset && (asset.kind === "video" || asset.kind === "av")) {
-          return {
-            spanId: span.span_id,
-            takeId: span.take_id,
-            sequenceId: span.sequence_id,
-            start,
-            end,
-            duration,
-            kind: "video",
-            assetId: n.asset_id,
-            inSec: ratToSec(n.in),
-          };
-        }
+    for (const rawNode of span.nodes || []) {
+      const found = findVisualLeaf(rawNode);
+      if (!found) continue;
+      const n = found.node;
+      if (found.kind === "video") {
+        return {
+          spanId: span.span_id,
+          takeId: span.take_id,
+          sequenceId: span.sequence_id,
+          start,
+          end,
+          duration,
+          kind: "video",
+          assetId: n.asset_id,
+          inSec: ratToSec(n.in),
+          rate: parseRate(n.rate),
+        };
       }
-      if (n.kind === "card") {
+      if (found.kind === "card") {
         return {
           spanId: span.span_id,
           takeId: span.take_id,
@@ -263,7 +430,11 @@
 
   async function syncActiveColorLut() {
     const lutOv = (state.plan?.overlays || []).find(
-      (o) => o.node?.kind === "op" && o.node?.op_name === "color.lut" && o.node?.asset_id
+      (o) =>
+        o.node?.kind === "op" &&
+        o.node?.op_name === "color.lut" &&
+        o.node?.asset_id &&
+        !unwrapOverlayNode(o.node)
     );
     const canvas = $("grade-canvas");
     if (!lutOv) {
@@ -339,7 +510,38 @@
     gl.drawArrays(gl.TRIANGLES, 0, 6);
   }
 
-  // ─── Live Embedded Code Overlays (60fps Transparent Sandboxed Iframes) ──────
+  // ─── Live Embedded Code Overlays (Opaque-Origin Sandboxed Iframes via postMessage) ──
+  function postCodeFrame(ov, localT) {
+    try {
+      const win = ov.iframe?.contentWindow;
+      if (win) {
+        win.postMessage(
+          {
+            type: "cutfile:renderFrame",
+            t: Math.max(0, localT),
+            duration: ov.duration,
+            params: ov.params,
+          },
+          "*"
+        );
+      }
+    } catch {
+      // ignore load/detach race
+    }
+  }
+
+  function markCodeOverlayReady(ov) {
+    ov.ready = true;
+    const visible = state.codeEnabled && state.playhead >= ov.start && state.playhead <= ov.end;
+    ov.iframe.classList.toggle("visible", visible);
+    if (visible && ov.hasVisualOps) {
+      ov.iframe.style.opacity = String(computeOverlayOpacity(ov, state.playhead));
+    } else if (!visible) {
+      ov.iframe.style.opacity = "";
+    }
+    postCodeFrame(ov, visible ? Math.max(0, state.playhead - ov.start) : 0);
+  }
+
   function mountCodeOverlays(cacheBust = "") {
     const layer = $("code-layer");
     if (!layer) return;
@@ -347,31 +549,39 @@
     state.codeOverlays = [];
 
     for (const ov of state.plan?.overlays || []) {
-      if (ov.node?.kind !== "code" || !ov.node.asset_id) continue;
-      const asset = findAsset(ov.node.asset_id);
+      const unwrapped = unwrapOverlayNode(ov.node);
+      if (!unwrapped || unwrapped.node?.kind !== "code" || !unwrapped.node.asset_id) continue;
+      const codeNode = unwrapped.node;
+      const asset = findAsset(codeNode.asset_id);
       if (!asset?.blob_sha256) continue;
 
+      const opsInfo = extractOverlayOps(unwrapped.ops);
       const iframe = document.createElement("iframe");
       iframe.className = "code-frame";
-      iframe.setAttribute("sandbox", "allow-scripts allow-same-origin");
+      iframe.setAttribute("sandbox", "allow-scripts");
+      iframe.style.zIndex = String(ov.layer ?? 10);
+      applyStaticOverlayOps(iframe, opsInfo);
       iframe.src = `/api/blob/${encodeURIComponent(asset.blob_sha256)}${cacheBust ? `?v=${cacheBust}` : ""}`;
 
       const entry = {
         id: ov.overlay_id,
-        assetId: ov.node.asset_id,
+        layer: ov.layer ?? 10,
+        assetId: codeNode.asset_id,
         blobSha: asset.blob_sha256,
         start: ratToSec(ov.start),
         end: ratToSec(ov.end),
         duration: ratToSec(ov.duration),
         startTuple: ov.start,
         anchorSource: ov.anchor_source,
-        params: ov.node.params || {},
+        params: codeNode.params || {},
+        opacity: opsInfo.opacity,
+        fadeOps: opsInfo.fadeOps,
+        hasVisualOps: opsInfo.hasVisualOps,
         iframe,
         ready: false,
       };
       iframe.addEventListener("load", () => {
-        entry.ready = true;
-        renderCodeAt(state.playhead);
+        markCodeOverlayReady(entry);
       });
       layer.appendChild(iframe);
       state.codeOverlays.push(entry);
@@ -382,14 +592,170 @@
     for (const ov of state.codeOverlays) {
       const visible = state.codeEnabled && t >= ov.start && t <= ov.end;
       ov.iframe.classList.toggle("visible", visible);
-      if (visible && ov.ready) {
+      if (visible) {
+        if (ov.hasVisualOps) {
+          ov.iframe.style.opacity = String(computeOverlayOpacity(ov, t));
+        }
+        if (ov.ready) {
+          postCodeFrame(ov, Math.max(0, t - ov.start));
+        }
+      } else if (ov.hasVisualOps) {
+        ov.iframe.style.opacity = "";
+      }
+    }
+  }
+
+  // ─── Live B-Roll (Video / Image) & Locked 3D / Gen Overlays ─────────────────
+  function pauseBrollVideos() {
+    for (const ov of state.brollOverlays) {
+      if (ov.mediaType === "video" && ov.el && !ov.el.paused) {
+        ov.el.pause();
+      }
+    }
+  }
+
+  function mountBrollOverlays() {
+    const layer = $("broll-layer");
+    if (!layer) return;
+    pauseBrollVideos();
+    layer.innerHTML = "";
+    state.brollOverlays = [];
+
+    for (const ov of state.plan?.overlays || []) {
+      const unwrapped = unwrapOverlayNode(ov.node);
+      if (!unwrapped) continue;
+      const leaf = unwrapped.node;
+
+      let mediaType = null;
+      let src = null;
+
+      if (leaf.kind === "media" && leaf.asset_id) {
+        const asset = findAsset(leaf.asset_id);
+        if (!asset) continue;
+        if (asset.kind === "video" || asset.kind === "av") {
+          mediaType = "video";
+          src = `/api/media/${encodeURIComponent(leaf.asset_id)}`;
+        } else if (asset.kind === "image") {
+          mediaType = "image";
+          src = `/api/media/${encodeURIComponent(leaf.asset_id)}`;
+        }
+      } else if ((leaf.kind === "3d" || leaf.kind === "gen") && leaf.lock) {
+        const cachedUri = String(leaf.lock.cached_uri || "");
+        mediaType = /\.(png|jpe?g|webp|gif|avif)$/i.test(cachedUri) ? "image" : "video";
+        src = `/api/lock-media/${encodeURIComponent(leaf.id)}`;
+      }
+
+      if (!mediaType || !src) continue;
+
+      const opsInfo = extractOverlayOps(unwrapped.ops);
+      const rate = parseRate(leaf.rate);
+      const inSec = ratToSec(leaf.in);
+      let el;
+
+      if (mediaType === "video") {
+        el = document.createElement("video");
+        el.muted = true;
+        el.playsInline = true;
+        el.preload = "auto";
+        el.setAttribute("muted", "");
+        el.setAttribute("playsinline", "");
+        el.setAttribute("preload", "auto");
+        el.src = src;
         try {
-          const win = ov.iframe.contentWindow;
-          if (win && typeof win.renderFrame === "function") {
-            win.renderFrame(Math.max(0, t - ov.start), ov.duration, ov.params);
+          el.playbackRate = rate;
+        } catch {}
+      } else {
+        el = document.createElement("img");
+        el.alt = leaf.params?.title || ov.overlay_id;
+        el.decoding = "async";
+        el.src = src;
+      }
+
+      el.className = "broll-item";
+      el.style.zIndex = String(ov.layer ?? 10);
+      applyStaticOverlayOps(el, opsInfo);
+
+      const entry = {
+        id: ov.overlay_id,
+        nodeId: leaf.id,
+        assetId: leaf.asset_id || null,
+        layer: ov.layer ?? 10,
+        mediaType,
+        start: ratToSec(ov.start),
+        end: ratToSec(ov.end),
+        duration: ratToSec(ov.duration),
+        inSec,
+        rate,
+        opacity: opsInfo.opacity,
+        fadeOps: opsInfo.fadeOps,
+        el,
+      };
+
+      if (mediaType === "video") {
+        el.addEventListener("loadedmetadata", () => {
+          try {
+            el.playbackRate = entry.rate;
+          } catch {}
+          renderBrollAt(state.playhead);
+        });
+      }
+
+      layer.appendChild(el);
+      state.brollOverlays.push(entry);
+    }
+  }
+
+  function renderBrollAt(t) {
+    const total = state.plan?.duration_seconds || 0;
+    for (const ov of state.brollOverlays) {
+      const visible = t >= ov.start && (t < ov.end || (ov.end >= total - 0.001 && t <= ov.end));
+      const el = ov.el;
+      if (!el) continue;
+
+      if (!visible) {
+        el.classList.remove("visible");
+        el.style.opacity = "0";
+        if (ov.mediaType === "video" && !el.paused) {
+          el.pause();
+        }
+        continue;
+      }
+
+      el.classList.add("visible");
+      el.style.opacity = String(computeOverlayOpacity(ov, t));
+
+      if (ov.mediaType === "video") {
+        const localT = Math.max(0, t - ov.start);
+        const rawTarget = Math.max(0, ov.inSec + localT * ov.rate);
+        const targetTime =
+          Number.isFinite(el.duration) && el.duration > 0
+            ? Math.min(rawTarget, Math.max(0, el.duration - 0.02))
+            : rawTarget;
+
+        if (Math.abs(el.playbackRate - ov.rate) > 0.001) {
+          try {
+            el.playbackRate = ov.rate;
+          } catch {}
+        }
+
+        if (state.playing) {
+          if (el.readyState >= 1) {
+            if (Math.abs(el.currentTime - targetTime) > 0.18) {
+              try {
+                el.currentTime = targetTime;
+              } catch {}
+            }
+            if (el.paused) {
+              el.play().catch(() => {});
+            }
           }
-        } catch {
-          // ignore load race
+        } else {
+          if (!el.paused) el.pause();
+          if (el.readyState >= 1 && Math.abs(el.currentTime - targetTime) > 0.04) {
+            try {
+              el.currentTime = targetTime;
+            } catch {}
+          }
         }
       }
     }
@@ -416,6 +782,7 @@
     standby.pause();
     const doSeek = () => {
       try {
+        standby.playbackRate = nextSeg.rate || 1;
         standby.currentTime = nextSeg.inSec;
       } catch {}
     };
@@ -466,9 +833,13 @@
     active.classList.add("active");
 
     ensureVideoSource(active, seg.assetId);
-    const target = seg.inSec + Math.max(0, offsetSec);
+    const rate = seg.rate || 1;
+    const target = seg.inSec + Math.max(0, offsetSec) * rate;
 
     const go = () => {
+      try {
+        active.playbackRate = rate;
+      } catch {}
       if (Math.abs(active.currentTime - target) > 0.12) active.currentTime = target;
       active.addEventListener("seeked", drawGradedVideoFrame, { once: true });
       if (shouldPlay) active.play().catch(() => {});
@@ -512,6 +883,7 @@
       state.playing = true;
       const idx = findSegmentAt(state.playhead);
       activateSegment(idx, state.playhead - state.segments[idx].start, true);
+      renderBrollAt(state.playhead);
       syncPlayButtons();
       startRaf();
     }
@@ -521,6 +893,7 @@
     state.playing = false;
     vidEls[0]?.pause();
     vidEls[1]?.pause();
+    pauseBrollVideos();
     if (state.rafId) {
       cancelAnimationFrame(state.rafId);
       state.rafId = null;
@@ -548,7 +921,8 @@
         if (seg.kind === "video") {
           const v = vidEls[state.activeVideoSlot];
           if (v && v.readyState >= 2 && !v.paused) {
-            state.playhead = seg.start + Math.max(0, v.currentTime - seg.inSec);
+            const rate = seg.rate || 1;
+            state.playhead = seg.start + Math.max(0, (v.currentTime - seg.inSec) / rate);
           } else {
             state.playhead += dt;
           }
@@ -585,6 +959,7 @@
     $("tc-readout").textContent = `${fmtTc(t)} / ${fmtTc(total)}`;
     $("tl-playhead").style.left = `calc(110px + (100% - 110px) * ${pct / 100})`;
     drawGradedVideoFrame();
+    renderBrollAt(t);
     renderCodeAt(t);
 
     // Highlight active spoken word
@@ -812,6 +1187,13 @@
       b.style.width = `${Math.max(1.5, (ov.duration / total) * 100)}%`;
       markers.appendChild(b);
     }
+    for (const ov of state.brollOverlays) {
+      const b = document.createElement("div");
+      b.className = "scrub-broll";
+      b.style.left = `${(ov.start / total) * 100}%`;
+      b.style.width = `${Math.max(1.5, (ov.duration / total) * 100)}%`;
+      markers.appendChild(b);
+    }
 
     // Track 1: Spans
     const spansLane = $("tl-spans");
@@ -822,12 +1204,13 @@
       el.className = "tl-span" + (branchSeqIds.has(seg.sequenceId) ? " branch-span" : "");
       el.style.left = `${(seg.start / total) * 100}%`;
       el.style.width = `calc(${(seg.duration / total) * 100}% - 3px)`;
+      const rateTag = seg.rate && Math.abs(seg.rate - 1) > 0.001 ? ` · ${seg.rate.toFixed(2).replace(/\.?0+$/, "")}×` : "";
       el.innerHTML = `
         <div class="tl-span-head">
           <span>${seg.spanId}</span>
           <span class="mono muted">${seg.takeId}</span>
         </div>
-        <div class="tl-span-sub">${seg.assetId || "card"} · ${seg.duration.toFixed(1)}s</div>
+        <div class="tl-span-sub">${seg.assetId || "card"} · ${seg.duration.toFixed(1)}s${rateTag}</div>
       `;
       spansLane.appendChild(el);
     }
@@ -836,17 +1219,21 @@
     const ovLane = $("tl-overlays");
     ovLane.innerHTML = "";
     $("tl-ov-count").textContent = `${plan.overlays.length} layers`;
+    const brollIdSet = new Set(state.brollOverlays.map((o) => o.id));
     for (const ov of plan.overlays) {
       const s = ratToSec(ov.start);
       const d = ratToSec(ov.duration);
       const spec = findOverlaySpec(ov.overlay_id);
-      const isCode = ov.node?.kind === "code";
+      const unwrapped = unwrapOverlayNode(ov.node);
+      const leaf = unwrapped ? unwrapped.node : ov.node;
+      const isCode = leaf?.kind === "code";
+      const isBroll = brollIdSet.has(ov.overlay_id);
       const el = document.createElement("div");
-      el.className = "tl-ov" + (isCode ? "" : " audio-ov");
+      el.className = "tl-ov" + (isCode ? "" : isBroll ? " broll-ov" : " audio-ov");
       el.style.left = `${(s / total) * 100}%`;
       el.style.width = `${Math.max(3, (d / total) * 100)}%`;
       const anchorTag = spec?.start_event_label ? `⚓ "${spec.start_event_label}"` : "⚓ span";
-      el.textContent = `${anchorTag} · ${ov.node?.params?.title || ov.overlay_id}`;
+      el.textContent = `${anchorTag} · ${leaf?.params?.title || ov.node?.params?.title || ov.overlay_id}`;
       ovLane.appendChild(el);
     }
   }
@@ -900,40 +1287,86 @@
 
   // ─── API Actions ────────────────────────────────────────────────────────────
   async function fetchResolveAndRefresh(preserveBaseline = true, cacheBust = "") {
+    const seq = ++state.refreshSeq;
+    if (state.refreshAbortController) {
+      state.refreshAbortController.abort();
+    }
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    state.refreshAbortController = controller;
+    if (document.documentElement) {
+      document.documentElement.dataset.refreshState = "loading";
+    }
+
     const wasPlaying = state.playing;
     const t0 = performance.now();
-    const res = await fetch(`/api/resolve${overrideQuery()}`);
-    const plan = await res.json();
-    const serverMs = res.headers.get("X-Cutfile-Resolve-Ms") || (performance.now() - t0).toFixed(2);
-    $("resolve-ms").textContent = `(resolved in ${serverMs} ms)`;
+    const query = overrideQuery();
+    const fetchOpts = controller ? { signal: controller.signal } : undefined;
 
-    state.plan = plan;
-    if (!preserveBaseline) {
-      state.baselineOverlayStarts = {};
-      for (const ov of plan.overlays || []) {
-        state.baselineOverlayStarts[ov.overlay_id] = ratToSec(ov.start);
+    try {
+      const [res, capRes] = await Promise.all([
+        fetch(`/api/resolve${query}`, fetchOpts),
+        fetch(`/api/captions${query}`, fetchOpts),
+      ]);
+      if (seq !== state.refreshSeq) return;
+      if (!res.ok) {
+        throw new Error(`Resolve request failed (${res.status})`);
+      }
+
+      const [plan, capData] = await Promise.all([
+        res.json(),
+        capRes.ok ? capRes.json() : Promise.resolve(null),
+      ]);
+      if (seq !== state.refreshSeq) return;
+
+      const serverMs = res.headers.get("X-Cutfile-Resolve-Ms") || (performance.now() - t0).toFixed(2);
+      $("resolve-ms").textContent = `(resolved in ${serverMs} ms)`;
+
+      state.plan = plan;
+      if (!preserveBaseline) {
+        state.baselineOverlayStarts = {};
+        for (const ov of plan.overlays || []) {
+          state.baselineOverlayStarts[ov.overlay_id] = ratToSec(ov.start);
+        }
+        state.baselineNodeChoices = {};
+        for (const nc of plan.node_choices || []) {
+          state.baselineNodeChoices[nc.choice_node_id] = nc.active_take_id;
+        }
+      }
+      state.segments = (plan.spans || []).map(extractVisualSegment);
+      state.preloadedSegIdx = -1;
+
+      mountBrollOverlays();
+      mountCodeOverlays(cacheBust);
+      await syncActiveColorLut();
+      if (seq !== state.refreshSeq) return;
+
+      renderTopBar();
+      renderControls();
+      renderBranchMap();
+      renderTimeline();
+      renderXrayDrawer();
+
+      if (capData) {
+        state.words = capData.words || [];
+        renderWordsStrip();
+      }
+
+      const clamped = Math.min(state.playhead, Math.max(0, (plan.duration_seconds || 0) - 0.05));
+      seekTo(clamped, wasPlaying);
+    } catch (err) {
+      // Only swallow intentional aborts caused by a newer refresh superseding this one.
+      if (controller?.signal.aborted && seq !== state.refreshSeq) {
+        return;
+      }
+      throw err;
+    } finally {
+      if (seq === state.refreshSeq) {
+        state.refreshAbortController = null;
+        if (document.documentElement) {
+          document.documentElement.dataset.refreshState = "idle";
+        }
       }
     }
-    state.segments = (plan.spans || []).map(extractVisualSegment);
-    state.preloadedSegIdx = -1;
-
-    mountCodeOverlays(cacheBust);
-    await syncActiveColorLut();
-    renderTopBar();
-    renderControls();
-    renderBranchMap();
-    renderTimeline();
-    renderXrayDrawer();
-
-    const capRes = await fetch(`/api/captions${overrideQuery()}`);
-    if (capRes.ok) {
-      const data = await capRes.json();
-      state.words = data.words || [];
-      renderWordsStrip();
-    }
-
-    const clamped = Math.min(state.playhead, Math.max(0, (plan.duration_seconds || 0) - 0.05));
-    seekTo(clamped, wasPlaying);
   }
 
   function renderBranchMap() {
@@ -1066,7 +1499,8 @@
   }
 
   async function selectNodeTake(choiceNodeId, takeNodeId) {
-    state.nodeOverrides[choiceNodeId] = takeNodeId;
+    if (state.baselineNodeChoices[choiceNodeId] === takeNodeId) delete state.nodeOverrides[choiceNodeId];
+    else state.nodeOverrides[choiceNodeId] = takeNodeId;
     await fetchResolveAndRefresh(true);
   }
 
@@ -1099,7 +1533,68 @@
     state.nodeOverrides = {};
     await fetchResolveAndRefresh(false);
     await fetchRevisions();
+    void fetchDoctorHealth();
     toast("Saved active takes atomically into .cut");
+  }
+
+  // ─── Container Health Indicator (Non-blocking /api/doctor) ──────────────────
+  function renderHealthPill(report) {
+    const pill = $("health-pill");
+    if (!pill || !report) return;
+    const issues = Array.isArray(report.issues) ? report.issues : [];
+    const errors =
+      typeof report.summary?.errors === "number"
+        ? report.summary.errors
+        : issues.filter((i) => i.severity === "error").length;
+    const warnings =
+      typeof report.summary?.warnings === "number"
+        ? report.summary.warnings
+        : issues.filter((i) => i.severity === "warning").length;
+
+    pill.classList.remove("healthy", "warn", "error");
+    if (errors > 0) {
+      pill.classList.add("error");
+      pill.textContent = `✕ ${errors} ${errors === 1 ? "error" : "errors"}`;
+    } else if (warnings > 0) {
+      pill.classList.add("warn");
+      pill.textContent = `⚠ ${warnings} ${warnings === 1 ? "warning" : "warnings"}`;
+    } else {
+      pill.classList.add("healthy");
+      pill.textContent = "✓ Healthy";
+    }
+
+    const tooltipLines = issues
+      .filter((i) => i && i.message)
+      .map((i) => {
+        const sev = i.severity ? `[${String(i.severity).toUpperCase()}] ` : "";
+        const target = i.targetId ? ` (${i.targetId})` : "";
+        return `${sev}${i.message}${target}`;
+      });
+    if (tooltipLines.length > 0) {
+      pill.title = tooltipLines.join("\n");
+    } else {
+      const passed = report.summary?.checksPassed;
+      pill.title =
+        typeof passed === "number"
+          ? `All ${passed} container health checks passed`
+          : "Container health checks passed";
+    }
+    pill.hidden = false;
+  }
+
+  async function fetchDoctorHealth() {
+    const pill = $("health-pill");
+    if (!pill) return;
+    try {
+      const res = await fetch("/api/doctor");
+      if (!res.ok) return;
+      const report = await res.json();
+      if (!report || typeof report !== "object") return;
+      state.doctor = report;
+      renderHealthPill(report);
+    } catch {
+      // Gracefully ignore if /api/doctor is unavailable
+    }
   }
 
   // ─── History / Undo ─────────────────────────────────────────────────────────
@@ -1193,6 +1688,7 @@
     state.nodeOverrides = {};
     await fetchResolveAndRefresh(false, String(Date.now()));
     await fetchRevisions();
+    void fetchDoctorHealth();
     toast(toastMsg);
   }
 
@@ -1357,7 +1853,7 @@
     const asset = findAsset(assetId);
     if (!asset?.blob_sha256) return;
     $("code-modal-title").textContent = `${asset.id} (${asset.engine || "html_canvas"}) · sha256:${asset.blob_sha256.slice(0, 12)}`;
-    const res = await fetch(`/api/blob/${encodeURIComponent(asset.blob_sha256)}`);
+    const res = await fetch(`/api/blob/${encodeURIComponent(asset.blob_sha256)}?raw=1`);
     $("code-editor").value = await res.text();
   }
 
@@ -1399,6 +1895,7 @@
     renderTopBar();
     renderXrayDrawer();
     await fetchRevisions();
+    void fetchDoctorHealth();
     $("code-modal").hidden = true;
     toast(`Updated ${assetId} inside .cut (${fmtBytes(data.byte_length)}) — live overlay reloaded!`);
   }
@@ -1498,11 +1995,23 @@
       }
     });
 
-    // Load initial inspect + plan + revision history
+    // Listen for opaque-origin sandboxed code overlay readiness messages
+    window.addEventListener("message", (ev) => {
+      if (!ev.data || ev.data.type !== "cutfile:ready") return;
+      for (const ov of state.codeOverlays) {
+        if (ov.iframe && ev.source === ov.iframe.contentWindow) {
+          markCodeOverlayReady(ov);
+          break;
+        }
+      }
+    });
+
+    // Load initial inspect + plan + revision history + non-blocking health check
     const insRes = await fetch("/api/inspect");
     state.inspect = await insRes.json();
     await fetchResolveAndRefresh(false);
     await fetchRevisions();
+    void fetchDoctorHealth();
   }
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);

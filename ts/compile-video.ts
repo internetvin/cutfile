@@ -1,14 +1,15 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, resolve as pathResolve } from "node:path";
+import { dirname, extname, isAbsolute, join, resolve as pathResolve } from "node:path";
 import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
 import { compileAudioInRam } from "./compile-audio.ts";
 import { generateFontFaceCSS, injectFontCSSIntoHTML } from "./fonts.ts";
 import { RationalTime } from "./rational.ts";
-import { findChromiumBinary, renderCodeWithChromium } from "./render-chromium.ts";
+import { ChromiumRendererSession, findChromiumBinary } from "./render-chromium.ts";
 import type { Cutfile } from "./store.ts";
-import type { ResolvedNode, ResolvedPlan } from "./types.ts";
+import type { Asset, ResolvedNode, ResolvedPlan } from "./types.ts";
 
 export interface VideoCompileOptions {
   baseDir?: string;
@@ -19,6 +20,8 @@ export interface VideoCompileOptions {
   codeRenderer?: "auto" | "chromium" | "webkit";
   /** Optional path to compiled CutfileHTMLRenderer binary (macOS WebKit fallback). */
   htmlRendererBin?: string;
+  /** Optional BS.1770 loudness normalization toward plan.output.target_lufs (default false). */
+  normalizeLufs?: boolean;
 }
 
 export interface VideoCompileResult {
@@ -32,6 +35,9 @@ export interface VideoCompileResult {
   renderedCodeOverlays: number;
   codeRendererUsed: "chromium" | "webkit" | "none";
 }
+
+const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"]);
+const AUDIO_EXTENSIONS = new Set([".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus"]);
 
 function resolveAssetPath(uri: string, baseDir: string): string {
   return isAbsolute(uri) ? uri : pathResolve(baseDir, uri);
@@ -49,37 +55,201 @@ function escapeFfmpegFilterPath(filePath: string): string {
   return filePath.replace(/\\/g, "\\\\").replace(/:/g, "\\:").replace(/'/g, "\\'");
 }
 
+function extensionFromMime(mime: string | undefined | null): string {
+  if (!mime) return "";
+  const clean = mime.split(";")[0].trim().toLowerCase();
+  switch (clean) {
+    case "video/mp4":
+      return ".mp4";
+    case "video/quicktime":
+      return ".mov";
+    case "video/webm":
+      return ".webm";
+    case "video/x-matroska":
+      return ".mkv";
+    case "image/png":
+      return ".png";
+    case "image/jpeg":
+      return ".jpg";
+    case "image/webp":
+      return ".webp";
+    case "image/gif":
+      return ".gif";
+    case "image/bmp":
+      return ".bmp";
+    case "image/tiff":
+      return ".tiff";
+    case "audio/wav":
+    case "audio/x-wav":
+      return ".wav";
+    default:
+      return "";
+  }
+}
+
+function isImageFilePath(filePath: string, mime?: string | null): boolean {
+  if (mime && mime.toLowerCase().startsWith("image/")) return true;
+  return IMAGE_EXTENSIONS.has(extname(filePath).toLowerCase());
+}
+
+function isAudioOnlyPath(filePath: string, mime?: string | null): boolean {
+  if (mime && mime.toLowerCase().startsWith("audio/")) return true;
+  return AUDIO_EXTENSIONS.has(extname(filePath).toLowerCase());
+}
+
+interface MaterializedBlob {
+  path: string;
+  mime: string;
+}
+
+function materializeBlobFile(
+  file: Cutfile,
+  blobSha256: string,
+  workDir: string,
+  blobCache: Map<string, MaterializedBlob>,
+  hintUri?: string | null,
+  fallbackExt = ".bin"
+): MaterializedBlob | null {
+  const cached = blobCache.get(blobSha256);
+  if (cached) return cached;
+
+  const blob = file.getBlob(blobSha256);
+  if (!blob) return null;
+
+  const ext =
+    extensionFromMime(blob.mime) ||
+    (hintUri ? extname(hintUri).toLowerCase() : "") ||
+    fallbackExt;
+  const outPath = join(workDir, `blob_${blobCache.size}_${blobSha256.slice(0, 12)}${ext}`);
+  writeFileSync(outPath, blob.data);
+  const entry: MaterializedBlob = { path: outPath, mime: blob.mime };
+  blobCache.set(blobSha256, entry);
+  return entry;
+}
+
+interface ResolvedMediaSource {
+  path: string;
+  isImage: boolean;
+}
+
+function resolveMediaAssetSource(
+  file: Cutfile,
+  asset: Asset,
+  profile: "proxy" | "master",
+  baseDir: string,
+  workDir: string,
+  blobCache: Map<string, MaterializedBlob>
+): ResolvedMediaSource | null {
+  const chosenUri = profile === "proxy" && asset.proxy_uri ? asset.proxy_uri : asset.uri;
+  if (chosenUri) {
+    const resolved = resolveAssetPath(chosenUri, baseDir);
+    if (existsSync(resolved)) {
+      return { path: resolved, isImage: asset.kind === "image" || isImageFilePath(resolved) };
+    }
+  }
+  if (profile === "proxy" && asset.proxy_uri && asset.uri && asset.uri !== asset.proxy_uri) {
+    const rawResolved = resolveAssetPath(asset.uri, baseDir);
+    if (existsSync(rawResolved)) {
+      return { path: rawResolved, isImage: asset.kind === "image" || isImageFilePath(rawResolved) };
+    }
+  }
+  if (asset.blob_sha256) {
+    const fallbackExt = asset.kind === "image" ? ".png" : ".mp4";
+    const materialized = materializeBlobFile(
+      file,
+      asset.blob_sha256,
+      workDir,
+      blobCache,
+      chosenUri ?? asset.uri,
+      fallbackExt
+    );
+    if (materialized) {
+      return {
+        path: materialized.path,
+        isImage: asset.kind === "image" || isImageFilePath(materialized.path, materialized.mime),
+      };
+    }
+  }
+  return null;
+}
+
+function resolveLockedNodeSource(
+  file: Cutfile,
+  node: ResolvedNode,
+  baseDir: string,
+  workDir: string,
+  blobCache: Map<string, MaterializedBlob>
+): ResolvedMediaSource | null {
+  if (!node.lock) return null;
+  if (node.lock.cached_uri) {
+    const resolved = resolveAssetPath(node.lock.cached_uri, baseDir);
+    if (existsSync(resolved)) {
+      if (isAudioOnlyPath(resolved)) return null;
+      return { path: resolved, isImage: isImageFilePath(resolved) };
+    }
+  }
+  if (node.lock.blob_sha256) {
+    const materialized = materializeBlobFile(
+      file,
+      node.lock.blob_sha256,
+      workDir,
+      blobCache,
+      node.lock.cached_uri,
+      ".mp4"
+    );
+    if (materialized) {
+      if (isAudioOnlyPath(materialized.path, materialized.mime)) return null;
+      return {
+        path: materialized.path,
+        isImage: isImageFilePath(materialized.path, materialized.mime),
+      };
+    }
+  }
+  return null;
+}
+
 interface UnwrappedVisual {
   visual: ResolvedNode;
   /** Color grading ops (`color.lut`, `color.grade`) in inner-to-outer application order. */
   colorOps: ResolvedNode[];
+  /** Video ops (`video.transform`, `video.fade`) in inner-to-outer application order. */
+  videoOps: ResolvedNode[];
 }
 
 function isColorOp(node: ResolvedNode): boolean {
   return node.kind === "op" && (node.op_name === "color.lut" || node.op_name === "color.grade");
 }
 
+function isVideoOp(node: ResolvedNode): boolean {
+  return node.kind === "op" && (node.op_name === "video.transform" || node.op_name === "video.fade");
+}
+
 function unwrapVisualNode(file: Cutfile, node: ResolvedNode): UnwrappedVisual | null {
   if (node.kind === "media" && node.asset_id) {
     const a = file.getAsset(node.asset_id);
     if (a && (a.kind === "video" || a.kind === "av" || a.kind === "image")) {
-      return { visual: node, colorOps: [] };
+      return { visual: node, colorOps: [], videoOps: [] };
     }
     return null;
   }
   if (node.kind === "card" || node.kind === "code" || node.kind === "3d" || node.kind === "gen") {
-    return { visual: node, colorOps: [] };
+    return { visual: node, colorOps: [], videoOps: [] };
   }
   if (node.kind === "op" && node.inputs.length > 0) {
     for (const child of node.inputs) {
       const inner = unwrapVisualNode(file, child);
       if (inner) {
         const colorOps = isColorOp(node) ? [...inner.colorOps, node] : inner.colorOps;
-        return { visual: inner.visual, colorOps };
+        const videoOps = isVideoOp(node) ? [...inner.videoOps, node] : inner.videoOps;
+        return { visual: inner.visual, colorOps, videoOps };
       }
     }
   }
   return null;
+}
+
+function isStandaloneColorOverlay(file: Cutfile, node: ResolvedNode): boolean {
+  return isColorOp(node) && unwrapVisualNode(file, node) === null;
 }
 
 function findVisualNode(file: Cutfile, nodes: ResolvedNode[]): UnwrappedVisual | null {
@@ -88,6 +258,274 @@ function findVisualNode(file: Cutfile, nodes: ResolvedNode[]): UnwrappedVisual |
     if (unwrapped) return unwrapped;
   }
   return null;
+}
+
+interface CropRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+interface ParsedVideoOps {
+  crops: CropRect[];
+  scale: number;
+  hasScale: boolean;
+  /** Resolved pixel x position when explicitly provided, or null to center on canvas. */
+  xPx: number | null;
+  /** Resolved pixel y position when explicitly provided, or null to center on canvas. */
+  yPx: number | null;
+  /** Effective opacity in [0, 1]. */
+  opacity: number;
+  /** Fade ops in inner-to-outer order. */
+  fades: Array<{ inSec: number; outSec: number }>;
+}
+
+function parseDurationParam(val: unknown): number {
+  if (typeof val === "number") {
+    return Number.isFinite(val) && val > 0 ? val : 0;
+  }
+  if (
+    (Array.isArray(val) && val.length === 2) ||
+    (typeof val === "object" && val !== null && "num" in val && "den" in val)
+  ) {
+    try {
+      const sec = RationalTime.from(val as [number, number] | { num: number; den: number }).toSeconds();
+      return Number.isFinite(sec) && sec > 0 ? sec : 0;
+    } catch {
+      return 0;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Resolve `video.transform` x/y coordinate:
+ * - If `0 < Math.abs(value) <= 1`, treat as a fraction of the output canvas dimension (`Math.round(value * canvasSize)`).
+ * - Otherwise (`0` or `> 1` / `< -1`), treat directly as pixel offset (`Math.round(value)`).
+ */
+function resolveAxisCoord(value: number, canvasSize: number): number {
+  if (Math.abs(value) <= 1 && Math.abs(value) > 0) {
+    return Math.round(value * canvasSize);
+  }
+  return Math.round(value);
+}
+
+function parseCropRect(raw: unknown): CropRect | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const x = typeof obj.x === "number" && Number.isFinite(obj.x) ? obj.x : 0;
+  const y = typeof obj.y === "number" && Number.isFinite(obj.y) ? obj.y : 0;
+  const w = typeof obj.width === "number" && Number.isFinite(obj.width) ? obj.width : 0;
+  const h = typeof obj.height === "number" && Number.isFinite(obj.height) ? obj.height : 0;
+  if (w <= 0 || h <= 0) return null;
+  return { x: Math.max(0, x), y: Math.max(0, y), width: w, height: h };
+}
+
+function buildCropFilter(crop: CropRect): string {
+  const wNormalized = crop.width <= 1;
+  const hNormalized = crop.height <= 1;
+  const xNormalized = crop.x > 0 && (crop.x < 1 || (crop.x === 1 && wNormalized));
+  const yNormalized = crop.y > 0 && (crop.y < 1 || (crop.y === 1 && hNormalized));
+
+  const wExpr = wNormalized ? `'max(2,trunc(iw*${crop.width.toFixed(6)}))'` : `${Math.max(2, Math.round(crop.width))}`;
+  const hExpr = hNormalized ? `'max(2,trunc(ih*${crop.height.toFixed(6)}))'` : `${Math.max(2, Math.round(crop.height))}`;
+  const xExpr = crop.x === 0 ? "0" : xNormalized ? `'trunc(iw*${crop.x.toFixed(6)})'` : `${Math.round(crop.x)}`;
+  const yExpr = crop.y === 0 ? "0" : yNormalized ? `'trunc(ih*${crop.y.toFixed(6)})'` : `${Math.round(crop.y)}`;
+
+  return `crop=w=${wExpr}:h=${hExpr}:x=${xExpr}:y=${yExpr}`;
+}
+
+function parseVideoOps(ops: ResolvedNode[], canvasWidth: number, canvasHeight: number): ParsedVideoOps {
+  const crops: CropRect[] = [];
+  let scale = 1;
+  let hasScale = false;
+  let xPx: number | null = null;
+  let yPx: number | null = null;
+  let opacity = 1;
+  const fades: Array<{ inSec: number; outSec: number }> = [];
+
+  for (const op of ops) {
+    if (op.kind !== "op") continue;
+    if (op.op_name === "video.transform") {
+      const crop = parseCropRect(op.params.crop);
+      if (crop) crops.push(crop);
+
+      if (typeof op.params.scale === "number" && Number.isFinite(op.params.scale) && op.params.scale > 0) {
+        scale *= op.params.scale;
+        hasScale = true;
+      }
+
+      if (typeof op.params.x === "number" && Number.isFinite(op.params.x)) {
+        const px = resolveAxisCoord(op.params.x, canvasWidth);
+        xPx = xPx === null ? px : xPx + px;
+      }
+
+      if (typeof op.params.y === "number" && Number.isFinite(op.params.y)) {
+        const py = resolveAxisCoord(op.params.y, canvasHeight);
+        yPx = yPx === null ? py : yPx + py;
+      }
+
+      if (typeof op.params.opacity === "number" && Number.isFinite(op.params.opacity)) {
+        opacity *= Math.max(0, Math.min(1, op.params.opacity));
+      }
+    } else if (op.op_name === "video.fade") {
+      const inSec = parseDurationParam(op.params.in);
+      const outSec = parseDurationParam(op.params.out);
+      if (inSec > 0 || outSec > 0) {
+        fades.push({ inSec, outSec });
+      }
+    }
+  }
+
+  return { crops, scale, hasScale, xPx, yPx, opacity, fades };
+}
+
+function buildFadeFilters(fades: Array<{ inSec: number; outSec: number }>, durSec: number, alpha: boolean): string[] {
+  const filters: string[] = [];
+  const alphaSuffix = alpha ? ":alpha=1" : "";
+  for (const f of fades) {
+    if (f.inSec > 0) {
+      filters.push(`fade=t=in:st=0:d=${f.inSec.toFixed(6)}${alphaSuffix}`);
+    }
+    if (f.outSec > 0) {
+      const st = Math.max(0, durSec - f.outSec);
+      filters.push(`fade=t=out:st=${st.toFixed(6)}:d=${f.outSec.toFixed(6)}${alphaSuffix}`);
+    }
+  }
+  return filters;
+}
+
+function buildImageInputArgs(filePath: string, durSec: number, fpsExpr: string): string[] {
+  if (extname(filePath).toLowerCase() === ".gif") {
+    return ["-stream_loop", "-1", "-t", durSec.toFixed(6), "-i", filePath];
+  }
+  return ["-loop", "1", "-framerate", fpsExpr, "-t", durSec.toFixed(6), "-i", filePath];
+}
+
+function renderSpanSegment(params: {
+  sourceInputArgs: string[];
+  sourcePreFilters: string[];
+  isAlreadyCanvasSized: boolean;
+  colorFilters: string[];
+  videoOps: ParsedVideoOps;
+  width: number;
+  height: number;
+  fpsExpr: string;
+  durSec: number;
+  segPath: string;
+}): void {
+  const {
+    sourceInputArgs,
+    sourcePreFilters,
+    isAlreadyCanvasSized,
+    colorFilters,
+    videoOps,
+    width,
+    height,
+    fpsExpr,
+    durSec,
+    segPath,
+  } = params;
+
+  const cropFilters = videoOps.crops.map(buildCropFilter);
+  const fadeFilters = buildFadeFilters(videoOps.fades, durSec, false);
+  const hasScaleDiff = Math.abs(videoOps.scale - 1) > 1e-6;
+  const needsCanvasComposite = hasScaleDiff || videoOps.xPx !== null || videoOps.yPx !== null;
+
+  if (!needsCanvasComposite) {
+    const filters: string[] = [...sourcePreFilters, ...cropFilters];
+    if (!isAlreadyCanvasSized || cropFilters.length > 0) {
+      filters.push(
+        `scale=${width}:${height}:force_original_aspect_ratio=decrease`,
+        `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2`
+      );
+    }
+    if (!isAlreadyCanvasSized) {
+      filters.push(`fps=${fpsExpr}`);
+    }
+    filters.push(...colorFilters);
+    if (videoOps.opacity < 1) {
+      const op = videoOps.opacity.toFixed(4);
+      filters.push(`format=rgb24`, `colorchannelmixer=rr=${op}:gg=${op}:bb=${op}`);
+    }
+    filters.push(...fadeFilters, "format=yuv420p");
+
+    execFileSync(
+      "ffmpeg",
+      [
+        "-y",
+        "-loglevel",
+        "error",
+        ...sourceInputArgs,
+        "-an",
+        "-vf",
+        filters.join(","),
+        "-t",
+        durSec.toFixed(6),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "18",
+        segPath,
+      ],
+      { stdio: "pipe" }
+    );
+    return;
+  }
+
+  // General canvas composite for scaled/panned/zoomed spans (handles scale < 1, scale > 1, and negative/off-screen offsets safely)
+  const targetW = Math.max(2, Math.round(width * videoOps.scale));
+  const targetH = Math.max(2, Math.round(height * videoOps.scale));
+  const hasSetpts = sourcePreFilters.some((f) => f.startsWith("setpts="));
+  const fgFilters: string[] = [
+    ...(hasSetpts ? [] : ["setpts=PTS-STARTPTS"]),
+    ...sourcePreFilters,
+    ...cropFilters,
+    `scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease`,
+    `fps=${fpsExpr}`,
+    ...colorFilters,
+    "format=rgba",
+  ];
+  if (videoOps.opacity < 1) {
+    fgFilters.push(`colorchannelmixer=aa=${videoOps.opacity.toFixed(4)}`);
+  }
+
+  const ox = videoOps.xPx !== null ? String(videoOps.xPx) : "(W-w)/2";
+  const oy = videoOps.yPx !== null ? String(videoOps.yPx) : "(H-h)/2";
+  const postFilters = [...fadeFilters, "format=yuv420p"];
+  const filterComplex = `[1:v]${fgFilters.join(",")}[fg];[0:v][fg]overlay=${ox}:${oy}:eof_action=pass,${postFilters.join(",")}[vout]`;
+
+  execFileSync(
+    "ffmpeg",
+    [
+      "-y",
+      "-loglevel",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      `color=c=black:s=${width}x${height}:r=${fpsExpr}:d=${durSec.toFixed(6)}`,
+      ...sourceInputArgs,
+      "-an",
+      "-filter_complex",
+      filterComplex,
+      "-map",
+      "[vout]",
+      "-t",
+      durSec.toFixed(6),
+      "-c:v",
+      "libx264",
+      "-preset",
+      "ultrafast",
+      "-crf",
+      "18",
+      segPath,
+    ],
+    { stdio: "pipe" }
+  );
 }
 
 function collectOverlayColorOps(node: ResolvedNode): ResolvedNode[] {
@@ -245,9 +683,24 @@ function renderCodeOverlayToFrames(
   return frameCount;
 }
 
+interface CompiledVisualOverlay {
+  layer: number;
+  startSec: number;
+  endSec: number;
+  durSec: number;
+  kind: "png_seq" | "image" | "video";
+  inputPath: string;
+  inSec: number;
+  sourceDurSec: number;
+  rateFloat: number;
+  colorFilters: string[];
+  videoOps: ParsedVideoOps;
+}
+
 /**
  * Target B/C: Reference Video Compiler (720p Proxy or Native 4K/Full Master .mp4).
- * Composites camera media + placeholder cards + locked gen nodes + deterministic HTML/Canvas code overlays + RAM PCM audio.
+ * Composites camera media + placeholder cards + locked gen/3d nodes + B-roll/image overlays +
+ * deterministic HTML/Canvas code overlays + video.transform/fade/color ops + RAM PCM audio.
  */
 export async function compileVideo(
   file: Cutfile,
@@ -259,7 +712,6 @@ export async function compileVideo(
   const profile = options.profile ?? "master";
   const fps = RationalTime.from(plan.output.fps);
   const fpsExpr = `${fps.num}/${fps.den}`;
-  const fpsFloat = fps.toSeconds();
 
   const width = profile === "proxy" ? Math.min(1280, plan.output.width) : plan.output.width;
   const height =
@@ -270,13 +722,20 @@ export async function compileVideo(
   const workDir = join(tmpdir(), `cutfile_render_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
   mkdirSync(workDir, { recursive: true });
 
+  let chromiumSession: ChromiumRendererSession | null = null;
+
   try {
     // 1. Compile master audio in RAM (<50ms)
     const wavPath = join(workDir, "audio.wav");
-    const audioResult = compileAudioInRam(file, plan, { baseDir, outputPath: wavPath });
+    const audioResult = compileAudioInRam(file, plan, {
+      baseDir,
+      outputPath: wavPath,
+      normalizeLufs: options.normalizeLufs,
+    });
 
-    // Cache of materialized `.cube` LUT files inside `workDir`
+    // Caches of materialized `.cube` LUT files and embedded media blobs inside `workDir`
     const lutCache = new Map<string, string>();
+    const blobCache = new Map<string, MaterializedBlob>();
 
     // 2. Render each primary timeline span into a normalized video segment
     const segmentPaths: string[] = [];
@@ -289,107 +748,109 @@ export async function compileVideo(
       const spanColorFilters = found
         ? buildColorOpFilters(file, found.colorOps, baseDir, workDir, lutCache)
         : [];
-      const colorFilterChain = spanColorFilters.length > 0 ? `,${spanColorFilters.join(",")}` : "";
+      const spanVideoOps = parseVideoOps(found?.videoOps ?? [], width, height);
 
       if (vis && vis.kind === "media" && vis.asset_id) {
         const asset = file.getAsset(vis.asset_id);
-        const chosenUri = profile === "proxy" && asset?.proxy_uri ? asset.proxy_uri : asset?.uri;
-        if (!chosenUri) {
-          throw new Error(`Media asset '${vis.asset_id}' missing URI`);
+        if (!asset) {
+          throw new Error(`Media asset '${vis.asset_id}' not found in .cut file`);
         }
-        const mediaPath = resolveAssetPath(chosenUri, baseDir);
-        const inSec = vis.in ? RationalTime.from(vis.in).toSeconds() : 0;
-        execFileSync(
-          "ffmpeg",
-          [
-            "-y",
-            "-loglevel",
-            "error",
-            "-ss",
-            inSec.toFixed(6),
-            "-t",
-            durSec.toFixed(6),
-            "-i",
-            mediaPath,
-            "-an",
-            "-vf",
-            `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,fps=${fpsExpr}${colorFilterChain},format=yuv420p`,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "18",
-            segPath,
-          ],
-          { stdio: "pipe" }
-        );
-      } else if (
-        vis &&
-        (vis.kind === "gen" || vis.kind === "3d") &&
-        vis.lock?.cached_uri &&
-        existsSync(resolveAssetPath(vis.lock.cached_uri, baseDir))
-      ) {
-        const mediaPath = resolveAssetPath(vis.lock.cached_uri, baseDir);
-        execFileSync(
-          "ffmpeg",
-          [
-            "-y",
-            "-loglevel",
-            "error",
-            "-t",
-            durSec.toFixed(6),
-            "-i",
-            mediaPath,
-            "-an",
-            "-vf",
-            `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,fps=${fpsExpr}${colorFilterChain},format=yuv420p`,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "18",
-            segPath,
-          ],
-          { stdio: "pipe" }
-        );
-      } else {
-        // Placeholder `card` slate (or unlocked `gen` / `3d` recipe slate)
-        const bg = typeof vis?.params.bg === "string" ? vis.params.bg : "#0B0C10";
-        const label =
-          vis?.kind === "card"
-            ? String(vis.params.text ?? `CARD: ${span.span_id}`)
-            : vis?.kind === "gen"
-              ? `GEN [${String(vis.params.model ?? "model")}]: ${String(vis.params.prompt ?? "")}`
-              : vis?.kind === "3d"
-                ? `3D RECIPE [${vis.asset_id ?? vis.id}]: render externally with cutfile blender`
-                : span.span_id;
-        const safeLabel = escapeDrawtext(label);
-        const fontSize = Math.max(24, Math.round(height * 0.038));
+        const source = resolveMediaAssetSource(file, asset, profile, baseDir, workDir, blobCache);
+        if (!source) {
+          throw new Error(`Media asset '${vis.asset_id}' missing readable URI and embedded blob`);
+        }
 
-        execFileSync(
-          "ffmpeg",
-          [
-            "-y",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            `color=c=${bg}:s=${width}x${height}:r=${fpsExpr}:d=${durSec.toFixed(6)}`,
-            "-vf",
-            `drawtext=text='${safeLabel}':fontcolor=white:fontsize=${fontSize}:x=(w-text_w)/2:y=(h-text_h)/2${colorFilterChain},format=yuv420p`,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "18",
+        if (source.isImage) {
+          renderSpanSegment({
+            sourceInputArgs: buildImageInputArgs(source.path, durSec, fpsExpr),
+            sourcePreFilters: [],
+            isAlreadyCanvasSized: false,
+            colorFilters: spanColorFilters,
+            videoOps: spanVideoOps,
+            width,
+            height,
+            fpsExpr,
+            durSec,
             segPath,
-          ],
-          { stdio: "pipe" }
-        );
+          });
+        } else {
+          const inSec = vis.in ? RationalTime.from(vis.in).toSeconds() : 0;
+          const rate = vis.rate ? RationalTime.from(vis.rate) : RationalTime.ONE;
+          const rateFloat = rate.toSeconds();
+          const isRetimed = rateFloat > 0 && Math.abs(rateFloat - 1) > 1e-6;
+          const sourceDurSec = isRetimed ? durSec * rateFloat : durSec;
+          const sourceInputArgs = ["-ss", inSec.toFixed(6), "-t", sourceDurSec.toFixed(6), "-i", source.path];
+          const sourcePreFilters = isRetimed ? [`setpts=(PTS-STARTPTS)/${rateFloat.toFixed(8)}`] : [];
+
+          renderSpanSegment({
+            sourceInputArgs,
+            sourcePreFilters,
+            isAlreadyCanvasSized: false,
+            colorFilters: spanColorFilters,
+            videoOps: spanVideoOps,
+            width,
+            height,
+            fpsExpr,
+            durSec,
+            segPath,
+          });
+        }
+      } else {
+        const lockedSource =
+          vis && (vis.kind === "gen" || vis.kind === "3d")
+            ? resolveLockedNodeSource(file, vis, baseDir, workDir, blobCache)
+            : null;
+
+        if (lockedSource) {
+          const sourceInputArgs = lockedSource.isImage
+            ? buildImageInputArgs(lockedSource.path, durSec, fpsExpr)
+            : ["-t", durSec.toFixed(6), "-i", lockedSource.path];
+          renderSpanSegment({
+            sourceInputArgs,
+            sourcePreFilters: [],
+            isAlreadyCanvasSized: false,
+            colorFilters: spanColorFilters,
+            videoOps: spanVideoOps,
+            width,
+            height,
+            fpsExpr,
+            durSec,
+            segPath,
+          });
+        } else {
+          // Placeholder `card` slate (or unlocked `gen` / `3d` recipe slate)
+          const bg = typeof vis?.params.bg === "string" ? vis.params.bg : "#0B0C10";
+          const label =
+            vis?.kind === "card"
+              ? String(vis.params.text ?? `CARD: ${span.span_id}`)
+              : vis?.kind === "gen"
+                ? `GEN [${String(vis.params.model ?? "model")}]: ${String(vis.params.prompt ?? "")}`
+                : vis?.kind === "3d"
+                  ? `3D RECIPE [${vis.asset_id ?? vis.id}]: render externally with cutfile blender`
+                  : span.span_id;
+          const safeLabel = escapeDrawtext(label);
+          const fontSize = Math.max(24, Math.round(height * 0.038));
+
+          renderSpanSegment({
+            sourceInputArgs: [
+              "-f",
+              "lavfi",
+              "-i",
+              `color=c=${bg}:s=${width}x${height}:r=${fpsExpr}:d=${durSec.toFixed(6)}`,
+            ],
+            sourcePreFilters: [
+              `drawtext=text='${safeLabel}':fontcolor=white:fontsize=${fontSize}:x=(w-text_w)/2:y=(h-text_h)/2`,
+            ],
+            isAlreadyCanvasSized: true,
+            colorFilters: spanColorFilters,
+            videoOps: spanVideoOps,
+            width,
+            height,
+            fpsExpr,
+            durSec,
+            segPath,
+          });
+        }
       }
 
       segmentPaths.push(segPath);
@@ -409,33 +870,14 @@ export async function compileVideo(
       { stdio: "pipe" }
     );
 
-    // 4. Render deterministic HTML/Canvas `code` overlays (cross-platform Chromium CDP or macOS WebKit)
-    //    and collect locked external `3d` (Blender) video overlays in layer order.
+    // 4. Collect all visual overlays (media video/image B-roll, locked gen/3d, deterministic HTML/Canvas code)
+    //    in exact layer order. Code overlays share ONE reusable ChromiumRendererSession.
     // Inject any embedded `.cut` font blobs as @font-face CSS for identical cross-OS typography
     const fontFaceCss = generateFontFaceCSS(file);
-    const visualOverlays: {
-      layer: number;
-      startSec: number;
-      endSec: number;
-      kind: "png_seq" | "video";
-      inputPath: string;
-    }[] = [];
-    const defaultRendererBin = pathResolve(
-      dirname(new URL(import.meta.url).pathname),
-      "..",
-      "swift",
-      ".build",
-      "release",
-      "cutfile-html-render"
-    );
-    const debugRendererBin = pathResolve(
-      dirname(new URL(import.meta.url).pathname),
-      "..",
-      "swift",
-      ".build",
-      "debug",
-      "cutfile-html-render"
-    );
+    const visualOverlays: CompiledVisualOverlay[] = [];
+    const moduleDir = dirname(fileURLToPath(import.meta.url));
+    const defaultRendererBin = pathResolve(moduleDir, "..", "swift", ".build", "release", "cutfile-html-render");
+    const debugRendererBin = pathResolve(moduleDir, "..", "swift", ".build", "debug", "cutfile-html-render");
     const webkitBin =
       options.htmlRendererBin ??
       (existsSync(defaultRendererBin) ? defaultRendererBin : existsSync(debugRendererBin) ? debugRendererBin : null);
@@ -446,91 +888,171 @@ export async function compileVideo(
     let codeRendererUsed: "chromium" | "webkit" | "none" = "none";
 
     const sortedOverlays = [...plan.overlays].sort((a, b) => a.layer - b.layer);
-    for (let i = 0; i < sortedOverlays.length; i++) {
-      const ov = sortedOverlays[i];
+    try {
+      for (let i = 0; i < sortedOverlays.length; i++) {
+        const ov = sortedOverlays[i];
 
-      if (ov.node.kind === "3d" && ov.node.lock?.cached_uri) {
-        const mediaPath = resolveAssetPath(ov.node.lock.cached_uri, baseDir);
-        if (existsSync(mediaPath)) {
-          visualOverlays.push({
-            layer: ov.layer,
-            startSec: RationalTime.from(ov.start).toSeconds(),
-            endSec: RationalTime.from(ov.end).toSeconds(),
-            kind: "video",
-            inputPath: mediaPath,
+        // Standalone color adjustment-layer overlays belong in Step 4b
+        if (isStandaloneColorOverlay(file, ov.node)) continue;
+
+        const unwrapped = unwrapVisualNode(file, ov.node);
+        if (!unwrapped) continue;
+
+        const vis = unwrapped.visual;
+        const startSec = RationalTime.from(ov.start).toSeconds();
+        const endSec = RationalTime.from(ov.end).toSeconds();
+        const durSec = RationalTime.from(ov.duration).toSeconds();
+        if (durSec <= 0) continue;
+
+        const ovColorFilters = buildColorOpFilters(file, unwrapped.colorOps, baseDir, workDir, lutCache);
+        const ovVideoOps = parseVideoOps(unwrapped.videoOps, width, height);
+
+        if (vis.kind === "media" && vis.asset_id) {
+          const asset = file.getAsset(vis.asset_id);
+          if (!asset || (asset.kind !== "video" && asset.kind !== "av" && asset.kind !== "image")) continue;
+          const source = resolveMediaAssetSource(file, asset, profile, baseDir, workDir, blobCache);
+          if (!source) continue;
+
+          if (source.isImage) {
+            visualOverlays.push({
+              layer: ov.layer,
+              startSec,
+              endSec,
+              durSec,
+              kind: "image",
+              inputPath: source.path,
+              inSec: 0,
+              sourceDurSec: durSec,
+              rateFloat: 1,
+              colorFilters: ovColorFilters,
+              videoOps: ovVideoOps,
+            });
+          } else {
+            const inSec = vis.in ? RationalTime.from(vis.in).toSeconds() : 0;
+            const rate = vis.rate ? RationalTime.from(vis.rate) : RationalTime.ONE;
+            const rateFloat = rate.toSeconds();
+            const isRetimed = rateFloat > 0 && Math.abs(rateFloat - 1) > 1e-6;
+            const sourceDurSec = isRetimed ? durSec * rateFloat : durSec;
+
+            visualOverlays.push({
+              layer: ov.layer,
+              startSec,
+              endSec,
+              durSec,
+              kind: "video",
+              inputPath: source.path,
+              inSec,
+              sourceDurSec,
+              rateFloat: isRetimed ? rateFloat : 1,
+              colorFilters: ovColorFilters,
+              videoOps: ovVideoOps,
+            });
+          }
+          continue;
+        }
+
+        if (vis.kind === "gen" || vis.kind === "3d") {
+          const lockedSource = resolveLockedNodeSource(file, vis, baseDir, workDir, blobCache);
+          if (lockedSource) {
+            visualOverlays.push({
+              layer: ov.layer,
+              startSec,
+              endSec,
+              durSec,
+              kind: lockedSource.isImage ? "image" : "video",
+              inputPath: lockedSource.path,
+              inSec: 0,
+              sourceDurSec: durSec,
+              rateFloat: 1,
+              colorFilters: ovColorFilters,
+              videoOps: ovVideoOps,
+            });
+          }
+          continue;
+        }
+
+        if (vis.kind !== "code" || !vis.asset_id) continue;
+
+        const asset = file.getAsset(vis.asset_id);
+        if (!asset) continue;
+        let htmlSource: string | null = null;
+        if (asset.blob_sha256) {
+          const blob = file.getBlob(asset.blob_sha256);
+          if (blob) htmlSource = Buffer.from(blob.data).toString("utf8");
+        } else if (asset.uri) {
+          htmlSource = readFileSync(resolveAssetPath(asset.uri, baseDir), "utf8");
+        }
+        if (!htmlSource) continue;
+
+        const ovDir = join(workDir, `code_ov_${i}`);
+        const useChromium =
+          requestedRenderer === "chromium" || (requestedRenderer === "auto" && chromeBin !== null);
+
+        if (useChromium) {
+          if (!chromeBin) {
+            throw new Error("Chromium renderer requested, but no Chrome/Chromium/Edge binary was found");
+          }
+          if (!chromiumSession) {
+            chromiumSession = await ChromiumRendererSession.launch({ chromeBin });
+          }
+          await chromiumSession.renderOverlay({
+            html: htmlSource,
+            outDir: ovDir,
+            width,
+            height,
+            fps,
+            duration: RationalTime.from(ov.duration),
+            params: vis.params,
+            fontFaceCss: fontFaceCss || undefined,
           });
-        }
-        continue;
-      }
-
-      if (ov.node.kind !== "code" || !ov.node.asset_id) continue;
-
-      const asset = file.getAsset(ov.node.asset_id);
-      if (!asset) continue;
-      let htmlSource: string | null = null;
-      if (asset.blob_sha256) {
-        const blob = file.getBlob(asset.blob_sha256);
-        if (blob) htmlSource = Buffer.from(blob.data).toString("utf8");
-      } else if (asset.uri) {
-        htmlSource = readFileSync(resolveAssetPath(asset.uri, baseDir), "utf8");
-      }
-      if (!htmlSource) continue;
-
-      const ovDir = join(workDir, `code_ov_${i}`);
-      const useChromium =
-        requestedRenderer === "chromium" || (requestedRenderer === "auto" && chromeBin !== null);
-
-      if (useChromium) {
-        if (!chromeBin) {
-          throw new Error("Chromium renderer requested, but no Chrome/Chromium/Edge binary was found");
-        }
-        await renderCodeWithChromium({
-          html: htmlSource,
-          outDir: ovDir,
-          width,
-          height,
-          fps,
-          duration: RationalTime.from(ov.duration),
-          params: ov.node.params,
-          fontFaceCss: fontFaceCss || undefined,
-          chromeBin,
-        });
-        codeRendererUsed = "chromium";
-      } else {
-        if (!webkitBin || !existsSync(webkitBin)) {
-          throw new Error(
-            `HTML code overlay '${ov.overlay_id}' requires Chromium (Windows/Linux/macOS) or cutfile-html-render (macOS WebKit)`
+          codeRendererUsed = "chromium";
+        } else {
+          if (!webkitBin || !existsSync(webkitBin)) {
+            throw new Error(
+              `HTML code overlay '${ov.overlay_id}' requires Chromium (Windows/Linux/macOS) or cutfile-html-render (macOS WebKit)`
+            );
+          }
+          const htmlWithFonts = fontFaceCss ? injectFontCSSIntoHTML(htmlSource, fontFaceCss) : htmlSource;
+          renderCodeOverlayToFrames(
+            webkitBin,
+            htmlWithFonts,
+            ovDir,
+            width,
+            height,
+            fps,
+            RationalTime.from(ov.duration),
+            vis.params
           );
+          codeRendererUsed = "webkit";
         }
-        const htmlWithFonts = fontFaceCss ? injectFontCSSIntoHTML(htmlSource, fontFaceCss) : htmlSource;
-        renderCodeOverlayToFrames(
-          webkitBin,
-          htmlWithFonts,
-          ovDir,
-          width,
-          height,
-          fps,
-          RationalTime.from(ov.duration),
-          ov.node.params
-        );
-        codeRendererUsed = "webkit";
-      }
 
-      visualOverlays.push({
-        layer: ov.layer,
-        startSec: RationalTime.from(ov.start).toSeconds(),
-        endSec: RationalTime.from(ov.end).toSeconds(),
-        kind: "png_seq",
-        inputPath: join(ovDir, "frame_%06d.png"),
-      });
-      renderedCodeOverlays++;
+        visualOverlays.push({
+          layer: ov.layer,
+          startSec,
+          endSec,
+          durSec,
+          kind: "png_seq",
+          inputPath: join(ovDir, "frame_%06d.png"),
+          inSec: 0,
+          sourceDurSec: durSec,
+          rateFloat: 1,
+          colorFilters: ovColorFilters,
+          videoOps: ovVideoOps,
+        });
+        renderedCodeOverlays++;
+      }
+    } finally {
+      if (chromiumSession) {
+        await chromiumSession.close();
+        chromiumSession = null;
+      }
     }
 
-    // 4b. Collect global/timed `color.lut` and `color.grade` overlays (applied to base video BEFORE `code` overlays
+    // 4b. Collect standalone global/timed `color.lut` and `color.grade` overlays (applied to base video BEFORE visual overlays
     //     so HTML/Canvas graphics remain crisp Rec.709 and are never double-graded)
     const baseColorFilters: string[] = [];
     const colorOverlays = [...plan.overlays]
-      .filter((ov) => isColorOp(ov.node))
+      .filter((ov) => isStandaloneColorOverlay(file, ov.node))
       .sort((a, b) => a.layer - b.layer);
 
     for (const ov of colorOverlays) {
@@ -542,13 +1064,18 @@ export async function compileVideo(
       baseColorFilters.push(...buildColorOpFilters(file, ops, baseDir, workDir, lutCache, enableExpr));
     }
 
-    // 5. Final composite: base video (+ global/overlay color grade) + alpha-over code & 3d overlays + RAM PCM audio -> .mp4
+    // 5. Final composite: base video (+ global/overlay color grade) + alpha-over media/image/gen/3d/code overlays + RAM PCM audio -> .mp4
     const ffmpegArgs: string[] = ["-y", "-loglevel", "error", "-i", baseVideoPath];
     for (const ov of visualOverlays) {
       if (ov.kind === "png_seq") {
-        ffmpegArgs.push("-framerate", String(fpsFloat), "-i", ov.inputPath);
+        ffmpegArgs.push("-framerate", fpsExpr, "-i", ov.inputPath);
+      } else if (ov.kind === "image") {
+        ffmpegArgs.push(...buildImageInputArgs(ov.inputPath, ov.durSec, fpsExpr));
       } else {
-        ffmpegArgs.push("-i", ov.inputPath);
+        if (ov.inSec > 0) {
+          ffmpegArgs.push("-ss", ov.inSec.toFixed(6));
+        }
+        ffmpegArgs.push("-t", ov.sourceDurSec.toFixed(6), "-i", ov.inputPath);
       }
     }
     ffmpegArgs.push("-i", wavPath);
@@ -589,15 +1116,55 @@ export async function compileVideo(
         const inIdx = idx + 1;
         const shifted = `ov_s_${idx}`;
         const outLabel = idx === visualOverlays.length - 1 ? "vout" : `v_${idx}`;
-        if (ov.kind === "video") {
-          filters.push(
-            `[${inIdx}:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps=${fpsExpr},format=rgba,setpts=PTS-STARTPTS+${ov.startSec.toFixed(6)}/TB[${shifted}]`
-          );
+        const vops = ov.videoOps;
+        const hasScaleDiff = Math.abs(vops.scale - 1) > 1e-6;
+        const chain: string[] = [];
+
+        // Normalize / retime local PTS starting at 0 so fades evaluate at overlay-local time [0, durSec]
+        if (ov.kind === "video" && Math.abs(ov.rateFloat - 1) > 1e-6) {
+          chain.push(`setpts=(PTS-STARTPTS)/${ov.rateFloat.toFixed(8)}`);
         } else {
-          filters.push(`[${inIdx}:v]setpts=PTS-STARTPTS+${ov.startSec.toFixed(6)}/TB[${shifted}]`);
+          chain.push("setpts=PTS-STARTPTS");
         }
+
+        // Apply crops before scaling
+        for (const crop of vops.crops) {
+          chain.push(buildCropFilter(crop));
+        }
+
+        const targetW = Math.max(2, Math.round(width * vops.scale));
+        const targetH = Math.max(2, Math.round(height * vops.scale));
+
+        if (ov.kind === "png_seq") {
+          if (hasScaleDiff) {
+            chain.push(`scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease`);
+          }
+        } else {
+          chain.push(`scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease`);
+          chain.push(`fps=${fpsExpr}`);
+        }
+
+        // Apply per-overlay color grading ops (if any)
+        chain.push(...ov.colorFilters);
+
+        // Ensure RGBA for alpha compositing, opacity modulation, and alpha fades
+        chain.push("format=rgba");
+
+        if (vops.opacity < 1) {
+          chain.push(`colorchannelmixer=aa=${vops.opacity.toFixed(4)}`);
+        }
+
+        chain.push(...buildFadeFilters(vops.fades, ov.durSec, true));
+
+        // Shift PTS into global timeline position [startSec, endSec]
+        chain.push(`setpts=PTS-STARTPTS+${ov.startSec.toFixed(6)}/TB`);
+
+        filters.push(`[${inIdx}:v]${chain.join(",")}[${shifted}]`);
+
+        const ox = vops.xPx !== null ? String(vops.xPx) : "(W-w)/2";
+        const oy = vops.yPx !== null ? String(vops.yPx) : "(H-h)/2";
         filters.push(
-          `[${prevLabel}][${shifted}]overlay=0:0:eof_action=pass:enable='between(t,${ov.startSec.toFixed(6)},${ov.endSec.toFixed(6)})'[${outLabel}]`
+          `[${prevLabel}][${shifted}]overlay=${ox}:${oy}:eof_action=pass:enable='between(t,${ov.startSec.toFixed(6)},${ov.endSec.toFixed(6)})'[${outLabel}]`
         );
         prevLabel = outLabel;
       });
@@ -640,6 +1207,9 @@ export async function compileVideo(
       codeRendererUsed,
     };
   } finally {
+    if (chromiumSession) {
+      await chromiumSession.close();
+    }
     rmSync(workDir, { recursive: true, force: true });
   }
 }

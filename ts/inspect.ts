@@ -4,9 +4,9 @@
  * and Canonical JSON Dump/Load Toolkit.
  *
  * Zero external dependencies. Runs natively on Node 22+ with TypeScript stripping:
- *   node --no-warnings cutfile/ts/inspect.ts tree <file.cut> [--take span=take] [--branch bp=branch]
+ *   node --no-warnings cutfile/ts/inspect.ts tree <file.cut> [--take span=take] [--branch bp=branch] [--node choice=take]
  *   node --no-warnings cutfile/ts/inspect.ts info <file.cut> [--json]
- *   node --no-warnings cutfile/ts/inspect.ts diff <fileA.cut> [fileB.cut] [--take span=take] [--branch bp=branch] [--json]
+ *   node --no-warnings cutfile/ts/inspect.ts diff <fileA.cut> [fileB.cut] [--take span=take] [--branch bp=branch] [--node choice=take] [--json]
  *   node --no-warnings cutfile/ts/inspect.ts dump <file.cut> [out.json]
  *   node --no-warnings cutfile/ts/inspect.ts load <in.json> <out.cut>
  */
@@ -87,6 +87,14 @@ export interface BranchDiffEntry {
   to_sequence_id: string | null;
 }
 
+export interface NodeChoiceDiffEntry {
+  kind: "added" | "removed" | "changed";
+  choice_node_id: string;
+  label: string;
+  from_take_id: string | null;
+  to_take_id: string | null;
+}
+
 export interface OverlayDiffAdded {
   kind: "added";
   overlay_id: string;
@@ -129,6 +137,7 @@ export interface PlanDiff {
   identical: boolean;
   duration: RationalDelta;
   branches: BranchDiffEntry[];
+  node_choices?: NodeChoiceDiffEntry[];
   spans: SpanDiffEntry[];
   overlays: OverlayDiffEntry[];
   output_changes: string[];
@@ -162,6 +171,7 @@ export interface FilmStats {
     nodes: number;
     nodes_by_kind: Record<string, number>;
     locks: number;
+    revisions: number;
   };
 }
 
@@ -312,6 +322,16 @@ export interface CutfileDumpLock {
   meta: MetaObject;
 }
 
+export interface CutfileDumpRevision {
+  id: string;
+  parent_id: string | null;
+  created_at: string;
+  author: string;
+  message: string;
+  snapshot_json: string;
+  meta: MetaObject;
+}
+
 export interface CutfileDump {
   format: "cutfile-dump/v1";
   schema_version: string;
@@ -328,6 +348,7 @@ export interface CutfileDump {
   overlays: CutfileDumpOverlay[];
   nodes: CutfileDumpNode[];
   locks: CutfileDumpLock[];
+  revisions?: CutfileDumpRevision[];
 }
 
 // ---------------------------------------------------------------------------
@@ -337,6 +358,13 @@ export interface CutfileDump {
 function parseJson<T>(raw: unknown, fallback: T): T {
   if (typeof raw !== "string" || raw.length === 0) return fallback;
   return JSON.parse(raw) as T;
+}
+
+function tableExists(db: Cutfile["db"], tableName: string): boolean {
+  const row = db
+    .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`)
+    .get(tableName);
+  return row !== undefined;
 }
 
 /** Recursively sort object keys so JSON output and equality checks are canonical. */
@@ -456,6 +484,15 @@ function formatNodeSummary(node: ResolvedNode): string {
     } else if (node.inputs.length > 1) {
       parts.push(`-> [${node.inputs.map(formatNodeSummary).join("; ")}]`);
     }
+  } else if (node.kind === "choice") {
+    const label = typeof node.params.label === "string" ? ` "${truncateText(node.params.label, 40)}"` : "";
+    const active = typeof node.params.active === "string" ? ` active=${node.params.active}` : "";
+    parts.push(`choice(${node.id})${label}${active}`);
+  }
+
+  if (typeof node.meta.choice_node_id === "string") {
+    const takeId = typeof node.meta.choice_take_id === "string" ? node.meta.choice_take_id : node.id;
+    parts.push(`[choice:${node.meta.choice_node_id}=${takeId}]`);
   }
 
   return parts.join(" ");
@@ -516,10 +553,12 @@ export function formatFilmTree(file: Cutfile, options: ResolveOptions = {}): str
 
   const activeTakeOverrides = Object.entries(options.takeOverrides ?? {});
   const activeBranchOverrides = Object.entries(options.branchOverrides ?? {});
-  if (activeTakeOverrides.length > 0 || activeBranchOverrides.length > 0) {
+  const activeNodeOverrides = Object.entries(options.nodeOverrides ?? {});
+  if (activeTakeOverrides.length > 0 || activeBranchOverrides.length > 0 || activeNodeOverrides.length > 0) {
     const ovParts: string[] = [];
     for (const [k, v] of activeTakeOverrides) ovParts.push(`take:${k}=${v}`);
     for (const [k, v] of activeBranchOverrides) ovParts.push(`branch:${k}=${v}`);
+    for (const [k, v] of activeNodeOverrides) ovParts.push(`node:${k}=${v}`);
     lines.push(`Overrides: ${ovParts.join(", ")}`);
   }
 
@@ -732,6 +771,31 @@ export function formatFilmTree(file: Cutfile, options: ResolveOptions = {}): str
     );
   }
 
+  if (plan.node_choices && plan.node_choices.length > 0) {
+    lines.push("");
+    lines.push(`CHOICE STACKS (${plan.node_choices.length}):`);
+    plan.node_choices.forEach((nc, idx) => {
+      const isLast = idx === plan.node_choices!.length - 1;
+      const connector = isLast ? "└─ " : "├─ ";
+      const childIndent = isLast ? "   " : "│  ";
+      const isNodeOverride = options.nodeOverrides?.[nc.choice_node_id] !== undefined;
+      const ovTag = isNodeOverride ? " [override]" : "";
+      const labelStr = nc.label && nc.label !== nc.choice_node_id ? ` "${nc.label}"` : "";
+      lines.push(
+        `${connector}CHOICE ${nc.choice_node_id}${labelStr} (active: ${nc.active_take_id}${ovTag})`
+      );
+      const takeList = nc.available_takes
+        .map((t) => {
+          const active = t.id === nc.active_take_id;
+          const mark = active ? (isNodeOverride ? "*[override]" : "*") : "";
+          const tLabel = t.label && t.label !== t.id ? ` "${t.label}"` : "";
+          return `${t.id}${mark}(${t.kind}${tLabel})`;
+        })
+        .join(", ");
+      lines.push(`${childIndent}takes: [${takeList}]`);
+    });
+  }
+
   if (plan.warnings.length > 0) {
     lines.push("");
     lines.push(`WARNINGS (${plan.warnings.length}):`);
@@ -811,6 +875,42 @@ export function diffPlans(planA: ResolvedPlan, planB: ResolvedPlan): PlanDiff {
         to_branch_id: b.branch_id,
         from_sequence_id: a.sequence_id,
         to_sequence_id: b.sequence_id,
+      });
+    }
+  }
+
+  // Choice stack (Universal Take Stack) differences
+  const choiceA = new Map((planA.node_choices ?? []).map((c) => [c.choice_node_id, c]));
+  const choiceB = new Map((planB.node_choices ?? []).map((c) => [c.choice_node_id, c]));
+  const allChoiceIds = Array.from(new Set([...choiceA.keys(), ...choiceB.keys()]));
+  const nodeChoices: NodeChoiceDiffEntry[] = [];
+
+  for (const choiceId of allChoiceIds) {
+    const a = choiceA.get(choiceId);
+    const b = choiceB.get(choiceId);
+    if (!a && b) {
+      nodeChoices.push({
+        kind: "added",
+        choice_node_id: choiceId,
+        label: b.label,
+        from_take_id: null,
+        to_take_id: b.active_take_id,
+      });
+    } else if (a && !b) {
+      nodeChoices.push({
+        kind: "removed",
+        choice_node_id: choiceId,
+        label: a.label,
+        from_take_id: a.active_take_id,
+        to_take_id: null,
+      });
+    } else if (a && b && a.active_take_id !== b.active_take_id) {
+      nodeChoices.push({
+        kind: "changed",
+        choice_node_id: choiceId,
+        label: b.label || a.label,
+        from_take_id: a.active_take_id,
+        to_take_id: b.active_take_id,
       });
     }
   }
@@ -955,6 +1055,7 @@ export function diffPlans(planA: ResolvedPlan, planB: ResolvedPlan): PlanDiff {
     isZeroDelta(duration) &&
     outputChanges.length === 0 &&
     branches.length === 0 &&
+    nodeChoices.length === 0 &&
     spans.length === 0 &&
     overlays.length === 0;
 
@@ -964,6 +1065,7 @@ export function diffPlans(planA: ResolvedPlan, planB: ResolvedPlan): PlanDiff {
     identical,
     duration,
     branches,
+    ...(nodeChoices.length > 0 ? { node_choices: nodeChoices } : {}),
     spans,
     overlays,
     output_changes: outputChanges,
@@ -985,7 +1087,7 @@ export function formatPlanDiff(diff: PlanDiff): string {
   );
 
   if (diff.identical) {
-    lines.push("Status: IDENTICAL (no branch, span, overlay, or output differences)");
+    lines.push("Status: IDENTICAL (no branch, choice, span, overlay, or output differences)");
     return lines.join("\n");
   }
 
@@ -1009,6 +1111,21 @@ export function formatPlanDiff(diff: PlanDiff): string {
         lines.push(
           `  ~ ${b.branch_point_id}: ${b.from_branch_id} (${b.from_sequence_id}) -> ${b.to_branch_id} (${b.to_sequence_id})`
         );
+      }
+    }
+  }
+
+  if (diff.node_choices && diff.node_choices.length > 0) {
+    lines.push("");
+    lines.push(`CHOICE STACKS (${diff.node_choices.length}):`);
+    for (const c of diff.node_choices) {
+      const labelStr = c.label && c.label !== c.choice_node_id ? ` "${c.label}"` : "";
+      if (c.kind === "added") {
+        lines.push(`  + ${c.choice_node_id}${labelStr}: ${c.to_take_id}`);
+      } else if (c.kind === "removed") {
+        lines.push(`  - ${c.choice_node_id}${labelStr}: ${c.from_take_id}`);
+      } else {
+        lines.push(`  ~ ${c.choice_node_id}${labelStr}: ${c.from_take_id} -> ${c.to_take_id}`);
       }
     }
   }
@@ -1295,6 +1412,22 @@ export function dumpFilmToJson(file: Cutfile): CutfileDump {
     meta: canonicalize(parseJson<MetaObject>(r.meta, {})) as MetaObject,
   }));
 
+  const revisions: CutfileDumpRevision[] = tableExists(db, "revisions")
+    ? (
+        db
+          .prepare(`SELECT id, parent_id, created_at, author, message, snapshot_json, meta FROM revisions ORDER BY rowid ASC`)
+          .all() as Record<string, unknown>[]
+      ).map((r) => ({
+        id: String(r.id),
+        parent_id: r.parent_id != null ? String(r.parent_id) : null,
+        created_at: String(r.created_at),
+        author: String(r.author ?? ""),
+        message: String(r.message),
+        snapshot_json: String(r.snapshot_json),
+        meta: canonicalize(parseJson<MetaObject>(r.meta, {})) as MetaObject,
+      }))
+    : [];
+
   return {
     format: "cutfile-dump/v1",
     schema_version: film.schema_version,
@@ -1311,6 +1444,7 @@ export function dumpFilmToJson(file: Cutfile): CutfileDump {
     overlays,
     nodes,
     locks,
+    revisions,
   };
 }
 
@@ -1579,6 +1713,26 @@ export function loadFilmFromJson(outRxdPath: string, dump: CutfileDump): Cutfile
       );
     }
 
+    // 13. Revisions (preserve rowid order and parent_id FK integrity; optional for backwards compatibility)
+    if (dump.revisions && dump.revisions.length > 0) {
+      db.exec("PRAGMA defer_foreign_keys = ON;");
+      const insertRevision = db.prepare(`
+        INSERT INTO revisions (id, parent_id, created_at, author, message, snapshot_json, meta)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const rev of dump.revisions) {
+        insertRevision.run(
+          rev.id,
+          rev.parent_id ?? null,
+          rev.created_at,
+          rev.author ?? "",
+          rev.message,
+          rev.snapshot_json,
+          JSON.stringify(rev.meta ?? {})
+        );
+      }
+    }
+
     db.exec("COMMIT");
     return file;
   } catch (err) {
@@ -1656,6 +1810,7 @@ export function queryStats(file: Cutfile): FilmStats {
       nodes: countOf("nodes"),
       nodes_by_kind: groupCounts("nodes", "kind"),
       locks: countOf("locks"),
+      revisions: tableExists(db, "revisions") ? countOf("revisions") : 0,
     },
   };
 }
@@ -1683,6 +1838,7 @@ export function formatFilmStats(stats: FilmStats): string {
     `Overlays:      ${stats.counts.overlays}`,
     `Nodes:         ${stats.counts.nodes} (${fmtMap(stats.counts.nodes_by_kind)})`,
     `Locks:         ${stats.counts.locks}`,
+    `Revisions:     ${stats.counts.revisions}`,
   ];
   return lines.join("\n");
 }
@@ -1705,8 +1861,10 @@ function parseCliArgs(args: string[]): ParsedCliArgs {
   let outPath: string | null = null;
   const takeA: Record<string, string> = {};
   const branchA: Record<string, string> = {};
+  const nodeA: Record<string, string> = {};
   const takeB: Record<string, string> = {};
   const branchB: Record<string, string> = {};
+  const nodeB: Record<string, string> = {};
 
   const parsePair = (raw: string, flag: string): [string, string] => {
     const idx = raw.indexOf("=");
@@ -1722,18 +1880,53 @@ function parseCliArgs(args: string[]): ParsedCliArgs {
       json = true;
     } else if ((a === "-o" || a === "--out") && args[i + 1]) {
       outPath = args[++i];
+    } else if (a.startsWith("--out=")) {
+      outPath = a.slice("--out=".length);
     } else if ((a === "--take" || a === "--take-b") && args[i + 1]) {
       const [k, v] = parsePair(args[++i], a);
+      takeB[k] = v;
+    } else if (a.startsWith("--take=")) {
+      const [k, v] = parsePair(a.slice("--take=".length), "--take");
+      takeB[k] = v;
+    } else if (a.startsWith("--take-b=")) {
+      const [k, v] = parsePair(a.slice("--take-b=".length), "--take-b");
       takeB[k] = v;
     } else if ((a === "--branch" || a === "--branch-b") && args[i + 1]) {
       const [k, v] = parsePair(args[++i], a);
       branchB[k] = v;
+    } else if (a.startsWith("--branch=")) {
+      const [k, v] = parsePair(a.slice("--branch=".length), "--branch");
+      branchB[k] = v;
+    } else if (a.startsWith("--branch-b=")) {
+      const [k, v] = parsePair(a.slice("--branch-b=".length), "--branch-b");
+      branchB[k] = v;
+    } else if ((a === "--node" || a === "--node-b") && args[i + 1]) {
+      const [k, v] = parsePair(args[++i], a);
+      nodeB[k] = v;
+    } else if (a.startsWith("--node=")) {
+      const [k, v] = parsePair(a.slice("--node=".length), "--node");
+      nodeB[k] = v;
+    } else if (a.startsWith("--node-b=")) {
+      const [k, v] = parsePair(a.slice("--node-b=".length), "--node-b");
+      nodeB[k] = v;
     } else if (a === "--take-a" && args[i + 1]) {
       const [k, v] = parsePair(args[++i], a);
+      takeA[k] = v;
+    } else if (a.startsWith("--take-a=")) {
+      const [k, v] = parsePair(a.slice("--take-a=".length), "--take-a");
       takeA[k] = v;
     } else if (a === "--branch-a" && args[i + 1]) {
       const [k, v] = parsePair(args[++i], a);
       branchA[k] = v;
+    } else if (a.startsWith("--branch-a=")) {
+      const [k, v] = parsePair(a.slice("--branch-a=".length), "--branch-a");
+      branchA[k] = v;
+    } else if (a === "--node-a" && args[i + 1]) {
+      const [k, v] = parsePair(args[++i], a);
+      nodeA[k] = v;
+    } else if (a.startsWith("--node-a=")) {
+      const [k, v] = parsePair(a.slice("--node-a=".length), "--node-a");
+      nodeA[k] = v;
     } else if (a.startsWith("-")) {
       throw new Error(`Unknown flag '${a}'`);
     } else {
@@ -1745,8 +1938,8 @@ function parseCliArgs(args: string[]): ParsedCliArgs {
     positional,
     json,
     outPath,
-    optionsA: { takeOverrides: takeA, branchOverrides: branchA },
-    optionsB: { takeOverrides: takeB, branchOverrides: branchB },
+    optionsA: { takeOverrides: takeA, branchOverrides: branchA, nodeOverrides: nodeA },
+    optionsB: { takeOverrides: takeB, branchOverrides: branchB, nodeOverrides: nodeB },
   };
 }
 
@@ -1756,9 +1949,9 @@ function printUsage(): void {
       "Usage: node --no-warnings cutfile/ts/inspect.ts <cmd> ...",
       "",
       "Commands:",
-      "  tree <file.cut> [--take span=take] [--branch bp=branch]",
+      "  tree <file.cut> [--take span=take] [--branch bp=branch] [--node choice=take]",
       "  info <file.cut> [--json]",
-      "  diff <fileA.cut> [fileB.cut] [--take span=take] [--branch bp=branch] [--take-a k=v] [--branch-a k=v] [--json]",
+      "  diff <fileA.cut> [fileB.cut] [--take span=take] [--branch bp=branch] [--node choice=take] [--take-a k=v] [--branch-a k=v] [--node-a k=v] [--json]",
       "  dump <file.cut> [out.json]",
       "  load <in.json> <out.cut>",
     ].join("\n")
@@ -1851,7 +2044,7 @@ function runCli(argv: string[]): void {
     try {
       const stats = queryStats(file);
       console.log(
-        `[Cutfile Load] Reconstructed ${outRxdPath} | film=${stats.film_id} | spans=${stats.counts.spans} | takes=${stats.counts.takes} | blobs=${stats.counts.blobs} (${stats.counts.blob_total_bytes}B) | duration=${fmtRat(stats.resolved_duration)}s`
+        `[Cutfile Load] Reconstructed ${outRxdPath} | film=${stats.film_id} | spans=${stats.counts.spans} | takes=${stats.counts.takes} | blobs=${stats.counts.blobs} (${stats.counts.blob_total_bytes}B) | revisions=${stats.counts.revisions} | duration=${fmtRat(stats.resolved_duration)}s`
       );
     } finally {
       file.close();

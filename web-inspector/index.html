@@ -26,6 +26,7 @@
       </div>
 
       <div class="topbar-right">
+        <span class="health-pill" id="health-pill" hidden></span>
         <div class="duration-chip" title="Exact rational timeline duration (zero floating-point drift)">
           <span class="chip-k">EXACT DURATION</span>
           <span class="mono chip-v" id="dur-tc">00:00.00</span>
@@ -53,6 +54,9 @@
               <div class="card-slate-k">PLACEHOLDER CARD NODE</div>
               <div class="card-slate-v" id="card-slate-text"></div>
             </div>
+
+            <!-- Live B-roll (media video/av/image) and locked 3d/gen overlays -->
+            <div id="broll-layer" class="broll-layer"></div>
 
             <!-- Live sandboxed HTML/Canvas/3D overlays stored inside .cut blobs -->
             <div id="code-layer" class="code-layer"></div>

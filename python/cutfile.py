@@ -267,6 +267,8 @@ _REVISION_TABLES: tuple[str, ...] = (
     "locks",
 )
 
+_HEAD_REVISION_META_KEY = "__cutfile_head_revision_id"
+
 
 def sha256_hex(data: Union[bytes, bytearray, memoryview, str]) -> str:
     """Compute lowercase hexadecimal SHA-256 digest of bytes or UTF-8 string."""
@@ -926,6 +928,9 @@ class Cutfile:
         row = self.conn.execute("SELECT * FROM film LIMIT 1").fetchone()
         if row is None:
             raise ValueError("Cutfile file contains no film row")
+        meta = _parse_json(row["meta"], {})
+        if isinstance(meta, dict):
+            meta.pop(_HEAD_REVISION_META_KEY, None)
         return FilmConfig(
             id=str(row["id"]),
             schema_version=str(row["schema_version"]),
@@ -937,7 +942,7 @@ class Cutfile:
             sample_rate=int(row["sample_rate"]),
             channels=int(row["channels"]),
             target_lufs=float(row["target_lufs"]),
-            meta=_parse_json(row["meta"], {}),
+            meta=meta,
         )
 
     # ------------------------------------------------------------------
@@ -1706,8 +1711,60 @@ class Cutfile:
         )
 
     # ------------------------------------------------------------------
-    # Revisions (History & Undo)
+    # Revisions (History & Undo) & Blob Garbage Collection
     # ------------------------------------------------------------------
+
+    def _has_revisions_table(self) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'revisions'"
+        ).fetchone()
+        return row is not None
+
+    def _read_persisted_head_revision_id(self) -> Optional[str]:
+        row = self.conn.execute("SELECT meta FROM film LIMIT 1").fetchone()
+        if row is None:
+            return None
+        meta = _parse_json(row["meta"], {})
+        if isinstance(meta, dict):
+            raw = meta.get(_HEAD_REVISION_META_KEY)
+            if isinstance(raw, str) and raw:
+                return raw
+        return None
+
+    def _write_head_revision_id(self, rev_id: Optional[str]) -> None:
+        row = self.conn.execute("SELECT id, meta FROM film LIMIT 1").fetchone()
+        if row is None:
+            return
+        meta = _parse_json(row["meta"], {})
+        if not isinstance(meta, dict):
+            meta = {}
+        if rev_id is not None:
+            meta[_HEAD_REVISION_META_KEY] = rev_id
+        else:
+            meta.pop(_HEAD_REVISION_META_KEY, None)
+        self.conn.execute(
+            "UPDATE film SET meta = ? WHERE id = ?",
+            (_dump_json(meta), str(row["id"])),
+        )
+
+    def get_head_revision_id(self) -> Optional[str]:
+        """Return the current persisted head revision ID, falling back to the latest revision."""
+        if not self._has_revisions_table():
+            return None
+
+        persisted = self._read_persisted_head_revision_id()
+        if persisted is not None:
+            exists = self.conn.execute(
+                "SELECT id FROM revisions WHERE id = ?",
+                (persisted,),
+            ).fetchone()
+            if exists is not None:
+                return str(exists["id"])
+
+        latest = self.conn.execute(
+            "SELECT id FROM revisions ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+        return str(latest["id"]) if latest is not None else None
 
     def commit_revision(
         self,
@@ -1721,15 +1778,23 @@ class Cutfile:
         meta_dict = dict(meta or {})
 
         with self.transaction():
-            parent_row = self.conn.execute(
-                "SELECT id FROM revisions ORDER BY rowid DESC LIMIT 1"
-            ).fetchone()
-            parent_id = str(parent_row["id"]) if parent_row is not None else None
+            parent_id = self.get_head_revision_id()
 
             snapshot: dict[str, list[dict[str, Any]]] = {}
             for table in _REVISION_TABLES:
-                rows = self.conn.execute(f"SELECT * FROM {table}").fetchall()
-                snapshot[table] = [dict(r) for r in rows]
+                rows = self.conn.execute(f"SELECT * FROM {table} ORDER BY rowid ASC").fetchall()
+                if table == "film":
+                    cleaned: list[dict[str, Any]] = []
+                    for r in rows:
+                        rec = dict(r)
+                        film_meta = _parse_json(rec.get("meta"), {})
+                        if isinstance(film_meta, dict) and _HEAD_REVISION_META_KEY in film_meta:
+                            film_meta.pop(_HEAD_REVISION_META_KEY, None)
+                            rec["meta"] = _dump_json(film_meta)
+                        cleaned.append(rec)
+                    snapshot[table] = cleaned
+                else:
+                    snapshot[table] = [dict(r) for r in rows]
 
             snapshot_json = json.dumps(snapshot, separators=(",", ":"))
             self.conn.execute(
@@ -1747,6 +1812,7 @@ class Cutfile:
                     _dump_json(meta_dict),
                 ),
             )
+            self._write_head_revision_id(rev_id)
 
         return {
             "id": rev_id,
@@ -1803,6 +1869,7 @@ class Cutfile:
         if not isinstance(snapshot, dict):
             raise ValueError(f"Invalid snapshot_json in revision '{rev_id}'")
 
+        target_id = str(row["id"])
         # PRAGMA foreign_keys must be toggled outside any active transaction in SQLite.
         self.conn.execute("PRAGMA foreign_keys = OFF;")
         try:
@@ -1812,18 +1879,31 @@ class Cutfile:
                 for table in _REVISION_TABLES:
                     table_rows = snapshot.get(table) or []
                     for rec in table_rows:
-                        cols = list(rec.keys())
+                        rec_copy = dict(rec)
+                        if table == "film" and "meta" in rec_copy:
+                            film_meta = _parse_json(rec_copy.get("meta"), {})
+                            if isinstance(film_meta, dict) and _HEAD_REVISION_META_KEY in film_meta:
+                                film_meta.pop(_HEAD_REVISION_META_KEY, None)
+                                rec_copy["meta"] = _dump_json(film_meta)
+                        cols = list(rec_copy.keys())
                         col_list = ", ".join(f'"{c}"' for c in cols)
                         placeholders = ", ".join("?" for _ in cols)
                         self.conn.execute(
                             f"INSERT INTO {table} ({col_list}) VALUES ({placeholders})",
-                            [rec[c] for c in cols],
+                            [rec_copy[c] for c in cols],
                         )
+                self._write_head_revision_id(target_id)
+                fk_errors = self.conn.execute("PRAGMA foreign_key_check").fetchall()
+                if fk_errors:
+                    raise ValueError(
+                        f"Foreign key check failed after checkout of revision '{target_id}': "
+                        f"{[dict(e) for e in fk_errors]}"
+                    )
         finally:
             self.conn.execute("PRAGMA foreign_keys = ON;")
 
         return {
-            "id": str(row["id"]),
+            "id": target_id,
             "parent_id": str(row["parent_id"]) if row["parent_id"] is not None else None,
             "created_at": str(row["created_at"]),
             "author": str(row["author"]),
@@ -1832,13 +1912,91 @@ class Cutfile:
         }
 
     def undo_revision(self) -> Optional[dict[str, Any]]:
-        """Check out the latest revision's parent_id, or return None if none exists."""
+        """Check out the current head revision's parent_id, or return None if none exists."""
+        head_id = self.get_head_revision_id()
+        if head_id is None:
+            return None
         row = self.conn.execute(
-            "SELECT id, parent_id FROM revisions ORDER BY rowid DESC LIMIT 1"
+            "SELECT parent_id FROM revisions WHERE id = ?",
+            (head_id,),
         ).fetchone()
         if row is None or row["parent_id"] is None:
             return None
         return self.checkout_revision(str(row["parent_id"]))
+
+    def gc_blobs(
+        self,
+        include_revisions: bool = True,
+        vacuum: bool = True,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Garbage-collect unreferenced blobs from the `blobs` table.
+
+        Marks blobs referenced by live `assets.blob_sha256`, live `locks.blob_sha256`,
+        and (when `include_revisions=True`) `assets`/`locks` inside `revisions.snapshot_json`.
+        """
+        referenced: set[str] = set()
+
+        for row in self.conn.execute(
+            "SELECT DISTINCT blob_sha256 FROM assets WHERE blob_sha256 IS NOT NULL"
+        ).fetchall():
+            sha = row["blob_sha256"]
+            if isinstance(sha, str) and sha:
+                referenced.add(sha)
+
+        for row in self.conn.execute(
+            "SELECT DISTINCT blob_sha256 FROM locks WHERE blob_sha256 IS NOT NULL"
+        ).fetchall():
+            sha = row["blob_sha256"]
+            if isinstance(sha, str) and sha:
+                referenced.add(sha)
+
+        if include_revisions and self._has_revisions_table():
+            for rev_row in self.conn.execute("SELECT snapshot_json FROM revisions").fetchall():
+                parsed = _parse_json(rev_row["snapshot_json"], {})
+                if not isinstance(parsed, dict):
+                    continue
+                for table_key in ("assets", "locks"):
+                    items = parsed.get(table_key)
+                    if not isinstance(items, list):
+                        continue
+                    for item in items:
+                        if isinstance(item, dict):
+                            sha = item.get("blob_sha256")
+                            if isinstance(sha, str) and sha:
+                                referenced.add(sha)
+
+        blob_rows = self.conn.execute("SELECT sha256, byte_length FROM blobs").fetchall()
+
+        unreferenced: list[tuple[str, int]] = []
+        referenced_blobs = 0
+        reclaimed_bytes = 0
+        for blob in blob_rows:
+            sha = str(blob["sha256"])
+            if sha in referenced:
+                referenced_blobs += 1
+            else:
+                byte_length = int(blob["byte_length"])
+                unreferenced.append((sha, byte_length))
+                reclaimed_bytes += byte_length
+
+        removed_blobs = len(unreferenced)
+        if not dry_run and removed_blobs > 0:
+            with self.transaction():
+                self.conn.executemany(
+                    "DELETE FROM blobs WHERE sha256 = ?",
+                    [(sha,) for sha, _ in unreferenced],
+                )
+            if vacuum and not self.conn.in_transaction:
+                self.conn.execute("VACUUM;")
+
+        return {
+            "total_blobs": len(blob_rows),
+            "referenced_blobs": referenced_blobs,
+            "removed_blobs": removed_blobs,
+            "reclaimed_bytes": reclaimed_bytes,
+            "dry_run": bool(dry_run),
+        }
 
     # ------------------------------------------------------------------
     # Internal node tree helper
@@ -2260,9 +2418,16 @@ def resolve_film(
             }
         )
 
-    # Total film duration covers main sequence and any trailing overlays (e.g. L-cut tails)
+    # Total film duration covers main sequence and any trailing media/code overlays (not global color-grade passes)
     total_duration = cursor
     for ov in resolved_overlays:
+        node = ov["node"]
+        if (
+            node.get("kind") == "op"
+            and isinstance(node.get("op_name"), str)
+            and node["op_name"].startswith("color.")
+        ):
+            continue
         ov_end = RationalTime.from_value(ov["end"])
         if ov_end > total_duration:
             total_duration = ov_end

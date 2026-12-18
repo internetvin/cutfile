@@ -16,6 +16,15 @@ import { pathToFileURL } from "node:url";
 import { inflateSync } from "node:zlib";
 import { RationalTime, type Rational } from "./rational.ts";
 
+export interface ChromiumSessionOptions {
+  /** Optional explicit Chrome / Chromium / Edge executable path (overrides auto-detection). */
+  chromeBin?: string;
+  /** Optional timeout (ms) for Chrome startup and individual CDP commands (default: 30000). */
+  timeoutMs?: number;
+  /** Force `--no-sandbox` on Linux (also auto-enabled when running as root or on sandbox launch failure). */
+  noSandbox?: boolean;
+}
+
 export interface ChromiumRenderOptions {
   /** HTML document containing `window.renderFrame(t, duration, params)`. */
   html: string;
@@ -291,6 +300,10 @@ export class CdpClient {
     });
   }
 
+  get isClosed(): boolean {
+    return this.closed || this.ws.readyState !== WebSocket.OPEN;
+  }
+
   on(method: string, listener: CdpEventListener): () => void {
     let set = this.listeners.get(method);
     if (!set) {
@@ -300,6 +313,9 @@ export class CdpClient {
     set.add(listener);
     return () => {
       set?.delete(listener);
+      if (set && set.size === 0) {
+        this.listeners.delete(method);
+      }
     };
   }
 
@@ -396,14 +412,34 @@ function buildSandboxScript(): string {
 })();`;
 }
 
+function isSandboxLaunchFailure(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /no-sandbox|usable sandbox|sandbox_linux|zygote|setuid|suid|running as root|failed to move to new namespace|credentials\.cc|seccomp|operation not permitted|clone_newuser|signal=SIGTRAP|signal=SIGABRT/i.test(
+    msg
+  );
+}
+
+function shouldDefaultNoSandbox(): boolean {
+  if (process.platform !== "linux") return false;
+  const envVal = process.env.CUTFILE_CHROME_NO_SANDBOX?.trim().toLowerCase();
+  if (envVal === "1" || envVal === "true" || envVal === "yes") return true;
+  if (typeof process.getuid === "function" && process.getuid() === 0) return true;
+  return false;
+}
+
 function launchChromium(
   chromeBin: string,
   userDataDir: string,
-  timeoutMs: number
+  timeoutMs: number,
+  opts?: { noSandbox?: boolean }
 ): Promise<{ child: ChildProcess; wsUrl: string }> {
   const args = [
     "--headless=new",
     "--remote-debugging-port=0",
+    "--disable-extensions",
+    "--disable-component-extensions-with-background-pages",
+    "--disable-default-apps",
+    "--disable-sync",
     "--disable-gpu-sandbox",
     "--hide-scrollbars",
     "--mute-audio",
@@ -412,9 +448,14 @@ function launchChromium(
     "--disable-background-timer-throttling",
     "--disable-backgrounding-occluded-windows",
     "--disable-renderer-backgrounding",
-    `--user-data-dir=${userDataDir}`,
-    "about:blank",
   ];
+  if (process.platform === "linux") {
+    args.push("--disable-dev-shm-usage");
+  }
+  if (opts?.noSandbox) {
+    args.push("--no-sandbox", "--disable-setuid-sandbox");
+  }
+  args.push(`--user-data-dir=${userDataDir}`, "about:blank");
 
   const child = spawn(chromeBin, args, {
     stdio: ["ignore", "pipe", "pipe"],
@@ -478,6 +519,33 @@ function launchChromium(
     child.on("exit", onExit);
     child.stderr?.on("data", onStderrData);
   });
+}
+
+async function launchChromiumWithFallback(
+  chromeBin: string,
+  userDataDir: string,
+  timeoutMs: number,
+  explicitNoSandbox?: boolean
+): Promise<{ child: ChildProcess; wsUrl: string }> {
+  const initialNoSandbox = explicitNoSandbox ?? shouldDefaultNoSandbox();
+  try {
+    return await launchChromium(chromeBin, userDataDir, timeoutMs, {
+      noSandbox: initialNoSandbox,
+    });
+  } catch (err) {
+    if (process.platform === "linux" && !initialNoSandbox && isSandboxLaunchFailure(err)) {
+      try {
+        rmSync(userDataDir, { recursive: true, force: true });
+        mkdirSync(userDataDir, { recursive: true });
+      } catch {
+        // ignore profile directory reset errors before retry
+      }
+      return await launchChromium(chromeBin, userDataDir, timeoutMs, {
+        noSandbox: true,
+      });
+    }
+    throw err;
+  }
 }
 
 async function waitForExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
@@ -556,6 +624,331 @@ function formatExceptionDetails(details: Record<string, unknown>): string {
 }
 
 /**
+ * Reusable headless Chromium browser session over a single CDP WebSocket connection.
+ *
+ * Launching Chrome once and calling `renderOverlay()` for each HTML/Canvas `code` overlay
+ * avoids per-overlay browser startup overhead while keeping every overlay isolated in its
+ * own short-lived CDP page target.
+ */
+export class ChromiumRendererSession {
+  private readonly child: ChildProcess;
+  private readonly client: CdpClient;
+  private readonly userDataDir: string;
+  private readonly defaultTimeoutMs: number;
+  private readonly binaryPath: string;
+  private closePromise: Promise<void> | null = null;
+  private closed = false;
+
+  private constructor(
+    child: ChildProcess,
+    client: CdpClient,
+    userDataDir: string,
+    defaultTimeoutMs: number,
+    binaryPath: string
+  ) {
+    this.child = child;
+    this.client = client;
+    this.userDataDir = userDataDir;
+    this.defaultTimeoutMs = defaultTimeoutMs;
+    this.binaryPath = binaryPath;
+  }
+
+  static async launch(opts?: ChromiumSessionOptions): Promise<ChromiumRendererSession> {
+    const chromeBin = opts?.chromeBin ?? findChromiumBinary();
+    if (!chromeBin || !isExecutableFile(chromeBin)) {
+      throw new Error(
+        "Could not find a local Chrome, Chromium, or Microsoft Edge binary. " +
+          "Install Chrome/Chromium/Edge or set CUTFILE_CHROME_BIN."
+      );
+    }
+
+    const timeoutMs = opts?.timeoutMs ?? 30_000;
+    const userDataDir = mkdtempSync(join(tmpdir(), "cutfile-cdp-"));
+
+    let child: ChildProcess | null = null;
+    try {
+      const launched = await launchChromiumWithFallback(
+        chromeBin,
+        userDataDir,
+        timeoutMs,
+        opts?.noSandbox
+      );
+      child = launched.child;
+      const client = await CdpClient.connect(launched.wsUrl, timeoutMs);
+      return new ChromiumRendererSession(child, client, userDataDir, timeoutMs, chromeBin);
+    } catch (err) {
+      await cleanupChromium(null, child, userDataDir);
+      throw err;
+    }
+  }
+
+  get chromeBin(): string {
+    return this.binaryPath;
+  }
+
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
+  getClient(): CdpClient {
+    return this.client;
+  }
+
+  private waitForSessionEvent(
+    method: string,
+    sessionId: string,
+    timeoutMs: number
+  ): { promise: Promise<Record<string, unknown>>; cancel: () => void } {
+    let off: (() => void) | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let settled = false;
+
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (off) {
+        off();
+        off = null;
+      }
+    };
+
+    const promise = new Promise<Record<string, unknown>>((resolve, reject) => {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error(`Timed out waiting for CDP event '${method}' after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      off = this.client.on(method, (params, sid) => {
+        if (sid === sessionId && !settled) {
+          settled = true;
+          cleanup();
+          resolve(params);
+        }
+      });
+    });
+
+    return {
+      promise,
+      cancel: () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+      },
+    };
+  }
+
+  async renderOverlay(options: ChromiumRenderOptions): Promise<number> {
+    if (this.closed) {
+      throw new Error("Cannot render overlay: ChromiumRendererSession is already closed");
+    }
+    if (this.client.isClosed) {
+      throw new Error("Cannot render overlay: underlying CDP connection is closed");
+    }
+
+    const width = Math.round(options.width);
+    const height = Math.round(options.height);
+    if (width <= 0 || height <= 0) {
+      throw new RangeError(`Invalid render dimensions: ${width}x${height}`);
+    }
+
+    const fps = RationalTime.from(options.fps);
+    const duration = RationalTime.from(options.duration);
+    const fpsNum = Number(fps.num);
+    const fpsDen = Number(fps.den);
+    const durationSec = duration.toSeconds();
+    const frameCount = Math.max(1, options.frameCount ?? duration.toFrames(fps));
+    const paramsJson = JSON.stringify(options.params ?? {});
+    const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs;
+
+    mkdirSync(options.outDir, { recursive: true });
+
+    let targetId: string | null = null;
+
+    try {
+      // 1. Create an isolated page target and attach with flattened session routing.
+      const created = await this.client.send<{ targetId: string }>(
+        "Target.createTarget",
+        { url: "about:blank" },
+        undefined,
+        timeoutMs
+      );
+      targetId = created.targetId;
+
+      const { sessionId } = await this.client.send<{ sessionId: string }>(
+        "Target.attachToTarget",
+        { targetId, flatten: true },
+        undefined,
+        timeoutMs
+      );
+
+      const pageSend = <T extends Record<string, unknown> = Record<string, unknown>>(
+        method: string,
+        params: Record<string, unknown> = {}
+      ): Promise<T> => this.client.send<T>(method, params, sessionId, timeoutMs);
+
+      await pageSend("Page.enable");
+      await pageSend("Runtime.enable");
+
+      // 2. Enforce exact pixel dimensions (DPR=1) and fully transparent default backdrop.
+      await pageSend("Emulation.setDeviceMetricsOverride", {
+        width,
+        height,
+        deviceScaleFactor: 1,
+        mobile: false,
+        screenWidth: width,
+        screenHeight: height,
+      });
+      await pageSend("Emulation.setDefaultBackgroundColorOverride", {
+        color: { r: 0, g: 0, b: 0, a: 0 },
+      });
+
+      // 3. Enforce deterministic zero-network sandbox before any page script executes.
+      const sandboxScript = buildSandboxScript();
+      await pageSend("Page.addScriptToEvaluateOnNewDocument", {
+        source: sandboxScript,
+      });
+
+      // 4. Inject optional @font-face CSS into <head> and load HTML content.
+      const finalHtml = injectFontFaceCss(options.html, options.fontFaceCss);
+      const htmlBytes = Buffer.byteLength(finalHtml, "utf8");
+
+      if (htmlBytes <= 1_400_000) {
+        // Data URL triggers a full document navigation so Page.addScriptToEvaluateOnNewDocument
+        // runs prior to any inline <script> and Page.loadEventFired fires reliably.
+        const loadWaiter = this.waitForSessionEvent("Page.loadEventFired", sessionId, timeoutMs);
+        try {
+          const dataUrl = `data:text/html;charset=utf-8;base64,${Buffer.from(finalHtml, "utf8").toString("base64")}`;
+          await pageSend("Page.navigate", { url: dataUrl });
+          await loadWaiter.promise;
+        } catch (err) {
+          loadWaiter.cancel();
+          throw err;
+        }
+      } else {
+        // Fallback for very large inline HTML bundles (>1.4 MB, e.g. large base64 fonts):
+        // navigate to about:blank so the new-document sandbox script executes, then set document content.
+        const frameTree = await pageSend<{ frameTree: { frame: { id: string } } }>(
+          "Page.getFrameTree"
+        );
+        const blankWaiter = this.waitForSessionEvent("Page.loadEventFired", sessionId, timeoutMs);
+        try {
+          await pageSend("Page.navigate", { url: "about:blank" });
+          await blankWaiter.promise;
+        } catch (err) {
+          blankWaiter.cancel();
+          throw err;
+        }
+        await pageSend("Page.setDocumentContent", {
+          frameId: frameTree.frameTree.frame.id,
+          html: finalHtml,
+        });
+        // Re-assert sandbox globals in case setDocumentContent reset any window bindings.
+        await pageSend("Runtime.evaluate", {
+          expression: sandboxScript,
+          awaitPromise: false,
+        });
+      }
+
+      // Wait for embedded/CSS fonts and stash params JSON in page memory once.
+      const initEval = await pageSend<{ exceptionDetails?: Record<string, unknown> }>(
+        "Runtime.evaluate",
+        {
+          expression: `(async () => {
+            window.__cutfileParamsJson = ${JSON.stringify(paramsJson)};
+            if (document.fonts && document.fonts.ready) {
+              await document.fonts.ready;
+            }
+            return true;
+          })()`,
+          awaitPromise: true,
+          returnByValue: true,
+        }
+      );
+      if (initEval.exceptionDetails) {
+        throw new Error(
+          `Document initialization error: ${formatExceptionDetails(initEval.exceptionDetails)}`
+        );
+      }
+
+      // 5. Step exact rational timestamps and capture transparent RGBA PNGs.
+      for (let frameIdx = 0; frameIdx < frameCount; frameIdx++) {
+        const t = (frameIdx * fpsDen) / fpsNum;
+        const nowMs = t * 1000;
+
+        const stepEval = await pageSend<{ exceptionDetails?: Record<string, unknown> }>(
+          "Runtime.evaluate",
+          {
+            expression: `new Promise((resolve, reject) => {
+              try {
+                window.__cutfileNowMs = ${nowMs};
+                if (typeof window.renderFrame === "function") {
+                  const params = JSON.parse(window.__cutfileParamsJson);
+                  const result = window.renderFrame(${t}, ${durationSec}, params);
+                  Promise.resolve(result).then(() => {
+                    requestAnimationFrame(() => resolve(true));
+                  }, reject);
+                } else {
+                  requestAnimationFrame(() => resolve(true));
+                }
+              } catch (err) {
+                reject(err);
+              }
+            })`,
+            awaitPromise: true,
+            returnByValue: true,
+          }
+        );
+
+        if (stepEval.exceptionDetails) {
+          throw new Error(
+            `JS error at frame ${frameIdx} (t=${t.toFixed(6)}s): ${formatExceptionDetails(stepEval.exceptionDetails)}`
+          );
+        }
+
+        const shot = await pageSend<{ data: string }>("Page.captureScreenshot", {
+          format: "png",
+          fromSurface: true,
+          optimizeForSpeed: true,
+          clip: { x: 0, y: 0, width, height, scale: 1 },
+        });
+
+        const outPath = join(options.outDir, `frame_${String(frameIdx).padStart(6, "0")}.png`);
+        writeFileSync(outPath, Buffer.from(shot.data, "base64"));
+      }
+
+      return frameCount;
+    } finally {
+      // Cleanly close ONLY this overlay's target so the browser stays alive and leak-free.
+      if (targetId && !this.closed && !this.client.isClosed) {
+        try {
+          await this.client.send(
+            "Target.closeTarget",
+            { targetId },
+            undefined,
+            Math.min(timeoutMs, 5_000)
+          );
+        } catch {
+          // ignore target close errors during cleanup
+        }
+      }
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.closePromise) {
+      return this.closePromise;
+    }
+    this.closed = true;
+    this.closePromise = cleanupChromium(this.client, this.child, this.userDataDir);
+    return this.closePromise;
+  }
+}
+
+/**
  * Render a deterministic Cutfile HTML/Canvas `code` overlay into a transparent RGBA PNG sequence
  * (`frame_000000.png ...`) using a local Chrome / Chromium / Edge browser over CDP.
  *
@@ -564,187 +957,31 @@ function formatExceptionDetails(details: Record<string, unknown>): string {
  * - Calls `window.renderFrame(t, durationSec, params)`
  * - Waits one animation frame (`requestAnimationFrame`)
  * - Captures exact `width x height` transparent RGBA PNG at `deviceScaleFactor: 1`
+ *
+ * Pass an existing `ChromiumRendererSession` via `options.session` to reuse one browser
+ * instance across multiple overlays without closing it.
  */
-export async function renderCodeWithChromium(options: ChromiumRenderOptions): Promise<number> {
+export async function renderCodeWithChromium(
+  options: ChromiumRenderOptions & { session?: ChromiumRendererSession }
+): Promise<number> {
+  if (options.session) {
+    return options.session.renderOverlay(options);
+  }
+
   const width = Math.round(options.width);
   const height = Math.round(options.height);
   if (width <= 0 || height <= 0) {
     throw new RangeError(`Invalid render dimensions: ${width}x${height}`);
   }
 
-  const chromeBin = options.chromeBin ?? findChromiumBinary();
-  if (!chromeBin || !isExecutableFile(chromeBin)) {
-    throw new Error(
-      "Could not find a local Chrome, Chromium, or Microsoft Edge binary. " +
-        "Install Chrome/Chromium/Edge or set CUTFILE_CHROME_BIN."
-    );
-  }
-
-  const fps = RationalTime.from(options.fps);
-  const duration = RationalTime.from(options.duration);
-  const fpsNum = Number(fps.num);
-  const fpsDen = Number(fps.den);
-  const durationSec = duration.toSeconds();
-  const frameCount = Math.max(1, options.frameCount ?? duration.toFrames(fps));
-  const paramsJson = JSON.stringify(options.params ?? {});
-  const timeoutMs = options.timeoutMs ?? 30_000;
-
-  mkdirSync(options.outDir, { recursive: true });
-  const userDataDir = mkdtempSync(join(tmpdir(), "cutfile-cdp-"));
-
-  let child: ChildProcess | null = null;
-  let client: CdpClient | null = null;
-
+  const session = await ChromiumRendererSession.launch({
+    chromeBin: options.chromeBin,
+    timeoutMs: options.timeoutMs,
+  });
   try {
-    const launched = await launchChromium(chromeBin, userDataDir, timeoutMs);
-    child = launched.child;
-    client = await CdpClient.connect(launched.wsUrl, timeoutMs);
-
-    // 1. Create an isolated page target and attach with flattened session routing.
-    const { targetId } = await client.send<{ targetId: string }>("Target.createTarget", {
-      url: "about:blank",
-    });
-    const { sessionId } = await client.send<{ sessionId: string }>("Target.attachToTarget", {
-      targetId,
-      flatten: true,
-    });
-
-    const pageSend = <T extends Record<string, unknown> = Record<string, unknown>>(
-      method: string,
-      params: Record<string, unknown> = {}
-    ): Promise<T> => client!.send<T>(method, params, sessionId, timeoutMs);
-
-    await pageSend("Page.enable");
-    await pageSend("Runtime.enable");
-
-    // 2. Enforce exact pixel dimensions (DPR=1) and fully transparent default backdrop.
-    await pageSend("Emulation.setDeviceMetricsOverride", {
-      width,
-      height,
-      deviceScaleFactor: 1,
-      mobile: false,
-      screenWidth: width,
-      screenHeight: height,
-    });
-    await pageSend("Emulation.setDefaultBackgroundColorOverride", {
-      color: { r: 0, g: 0, b: 0, a: 0 },
-    });
-
-    // 3. Enforce deterministic zero-network sandbox before any page script executes.
-    const sandboxScript = buildSandboxScript();
-    await pageSend("Page.addScriptToEvaluateOnNewDocument", {
-      source: sandboxScript,
-    });
-
-    // 4. Inject optional @font-face CSS into <head> and load HTML content.
-    const finalHtml = injectFontFaceCss(options.html, options.fontFaceCss);
-    const htmlBytes = Buffer.byteLength(finalHtml, "utf8");
-
-    if (htmlBytes <= 1_400_000) {
-      // Data URL triggers a full document navigation so Page.addScriptToEvaluateOnNewDocument
-      // runs prior to any inline <script> and Page.loadEventFired fires reliably.
-      const loadPromise = client.waitForEvent(
-        "Page.loadEventFired",
-        (_params, sid) => sid === sessionId,
-        timeoutMs
-      );
-      const dataUrl = `data:text/html;charset=utf-8;base64,${Buffer.from(finalHtml, "utf8").toString("base64")}`;
-      await pageSend("Page.navigate", { url: dataUrl });
-      await loadPromise;
-    } else {
-      // Fallback for very large inline HTML bundles (>1.4 MB, e.g. large base64 fonts):
-      // navigate to about:blank so the new-document sandbox script executes, then set document content.
-      const frameTree = await pageSend<{ frameTree: { frame: { id: string } } }>(
-        "Page.getFrameTree"
-      );
-      const blankLoad = client.waitForEvent(
-        "Page.loadEventFired",
-        (_params, sid) => sid === sessionId,
-        timeoutMs
-      );
-      await pageSend("Page.navigate", { url: "about:blank" });
-      await blankLoad;
-      await pageSend("Page.setDocumentContent", {
-        frameId: frameTree.frameTree.frame.id,
-        html: finalHtml,
-      });
-      // Re-assert sandbox globals in case setDocumentContent reset any window bindings.
-      await pageSend("Runtime.evaluate", {
-        expression: sandboxScript,
-        awaitPromise: false,
-      });
-    }
-
-    // Wait for embedded/CSS fonts and stash params JSON in page memory once.
-    const initEval = await pageSend<{ exceptionDetails?: Record<string, unknown> }>(
-      "Runtime.evaluate",
-      {
-        expression: `(async () => {
-          window.__cutfileParamsJson = ${JSON.stringify(paramsJson)};
-          if (document.fonts && document.fonts.ready) {
-            await document.fonts.ready;
-          }
-          return true;
-        })()`,
-        awaitPromise: true,
-        returnByValue: true,
-      }
-    );
-    if (initEval.exceptionDetails) {
-      throw new Error(
-        `Document initialization error: ${formatExceptionDetails(initEval.exceptionDetails)}`
-      );
-    }
-
-    // 5. Step exact rational timestamps and capture transparent RGBA PNGs.
-    for (let frameIdx = 0; frameIdx < frameCount; frameIdx++) {
-      const t = (frameIdx * fpsDen) / fpsNum;
-      const nowMs = t * 1000;
-
-      const stepEval = await pageSend<{ exceptionDetails?: Record<string, unknown> }>(
-        "Runtime.evaluate",
-        {
-          expression: `new Promise((resolve, reject) => {
-            try {
-              window.__cutfileNowMs = ${nowMs};
-              if (typeof window.renderFrame === "function") {
-                const params = JSON.parse(window.__cutfileParamsJson);
-                const result = window.renderFrame(${t}, ${durationSec}, params);
-                Promise.resolve(result).then(() => {
-                  requestAnimationFrame(() => resolve(true));
-                }, reject);
-              } else {
-                requestAnimationFrame(() => resolve(true));
-              }
-            } catch (err) {
-              reject(err);
-            }
-          })`,
-          awaitPromise: true,
-          returnByValue: true,
-        }
-      );
-
-      if (stepEval.exceptionDetails) {
-        throw new Error(
-          `JS error at frame ${frameIdx} (t=${t.toFixed(6)}s): ${formatExceptionDetails(stepEval.exceptionDetails)}`
-        );
-      }
-
-      const shot = await pageSend<{ data: string }>("Page.captureScreenshot", {
-        format: "png",
-        fromSurface: true,
-        optimizeForSpeed: true,
-        clip: { x: 0, y: 0, width, height, scale: 1 },
-      });
-
-      const outPath = join(options.outDir, `frame_${String(frameIdx).padStart(6, "0")}.png`);
-      writeFileSync(outPath, Buffer.from(shot.data, "base64"));
-    }
-
-    return frameCount;
+    return await session.renderOverlay(options);
   } finally {
-    await cleanupChromium(client, child, userDataDir);
+    await session.close();
   }
 }
 
@@ -848,13 +1085,13 @@ async function runSelfTest(): Promise<void> {
   }
   console.log(`[cutfile-cdp] Detected browser: ${chromeBin}`);
 
-  const outDir = mkdtempSync(join(tmpdir(), "cutfile-cdp-selftest-"));
+  const rootDir = mkdtempSync(join(tmpdir(), "cutfile-cdp-selftest-"));
   const width = 1280;
   const height = 720;
   const fps: [number, number] = [24, 1];
   const duration: [number, number] = [1, 8]; // 3 frames at 24fps
 
-  const html = `<!doctype html>
+  const buildOverlayHtml = (fillColor: string, sentinelKey: string) => `<!doctype html>
 <html>
 <head>
   <meta charset="utf-8" />
@@ -875,6 +1112,12 @@ async function runSelfTest(): Promise<void> {
   <script>
     const canvas = document.getElementById("c");
     const ctx = canvas.getContext("2d");
+
+    // Verify clean target isolation across overlays in a shared session
+    if (window.__cutfileOverlaySentinel && window.__cutfileOverlaySentinel !== ${JSON.stringify(sentinelKey)}) {
+      throw new Error("Target isolation broken: leaked sentinel " + window.__cutfileOverlaySentinel);
+    }
+    window.__cutfileOverlaySentinel = ${JSON.stringify(sentinelKey)};
 
     window.renderFrame = function (t, duration, params) {
       // Verify deterministic sandbox invariants
@@ -899,7 +1142,7 @@ async function runSelfTest(): Promise<void> {
 
       // Draw a translucent lower-third bar in the bottom region (leaving top-left fully transparent)
       const progress = duration > 0 ? t / duration : 0;
-      ctx.fillStyle = "rgba(24, 144, 255, 0.85)";
+      ctx.fillStyle = ${JSON.stringify(fillColor)};
       ctx.fillRect(100, 520, Math.round(400 + progress * 400), 120);
 
       ctx.fillStyle = "rgba(255, 255, 255, 1.0)";
@@ -910,6 +1153,9 @@ async function runSelfTest(): Promise<void> {
 </body>
 </html>`;
 
+  const htmlBlue = buildOverlayHtml("rgba(24, 144, 255, 0.85)", "overlay-blue");
+  const htmlCrimson = buildOverlayHtml("rgba(220, 38, 38, 0.85)", "overlay-crimson");
+
   const fontFaceCss = `
     @font-face {
       font-family: "CutfileTestSans";
@@ -918,26 +1164,13 @@ async function runSelfTest(): Promise<void> {
     }
   `;
 
-  try {
-    const t0 = performance.now();
-    const count = await renderCodeWithChromium({
-      html,
-      outDir,
-      width,
-      height,
-      fps,
-      duration,
-      params: { title: "CDP Transparent Overlay" },
-      fontFaceCss,
-      chromeBin,
-    });
-    const elapsedMs = performance.now() - t0;
-
-    if (count !== 3) {
-      throw new Error(`Expected 3 rendered frames, got ${count}`);
-    }
-
-    for (let i = 0; i < count; i++) {
+  const verifyFrames = (
+    outDir: string,
+    expectedCount: number,
+    label: string,
+    checkBarPixel?: (rgba: [number, number, number, number]) => void
+  ) => {
+    for (let i = 0; i < expectedCount; i++) {
       const framePath = join(outDir, `frame_${String(i).padStart(6, "0")}.png`);
       const buf = readFileSync(framePath);
       const info = inspectPngRgba(buf);
@@ -946,35 +1179,156 @@ async function runSelfTest(): Promise<void> {
 
       if (info.width !== width || info.height !== height) {
         throw new Error(
-          `Frame ${i} dimension mismatch: got ${info.width}x${info.height}, expected ${width}x${height}`
+          `[${label}] Frame ${i} dimension mismatch: got ${info.width}x${info.height}, expected ${width}x${height}`
         );
       }
       if (info.colorType !== 6 || info.bitDepth !== 8) {
         throw new Error(
-          `Frame ${i} is not 8-bit RGBA PNG (colorType=${info.colorType}, bitDepth=${info.bitDepth})`
+          `[${label}] Frame ${i} is not 8-bit RGBA PNG (colorType=${info.colorType}, bitDepth=${info.bitDepth})`
         );
       }
       if (corner[3] !== 0) {
         throw new Error(
-          `Frame ${i} top-left pixel (10,10) expected alpha=0, got rgba(${corner.join(",")})`
+          `[${label}] Frame ${i} top-left pixel (10,10) expected alpha=0, got rgba(${corner.join(",")})`
         );
       }
       if (bar[3] === 0) {
         throw new Error(
-          `Frame ${i} overlay bar pixel (110,550) expected non-zero alpha, got rgba(${bar.join(",")})`
+          `[${label}] Frame ${i} overlay bar pixel (110,550) expected non-zero alpha, got rgba(${bar.join(",")})`
+        );
+      }
+      checkBarPixel?.(bar);
+
+      console.log(
+        `[cutfile-cdp] [${label}] frame_${String(i).padStart(6, "0")}.png: ${info.width}x${info.height} RGBA8 (${buf.length} bytes), corner=rgba(${corner.join(",")}), bar=rgba(${bar.join(",")})`
+      );
+    }
+  };
+
+  try {
+    // Part 1: Two separate browser launches via renderCodeWithChromium (no shared session)
+    const separateDir1 = join(rootDir, "separate-1");
+    const separateDir2 = join(rootDir, "separate-2");
+    const tSep0 = performance.now();
+    const sepCount1 = await renderCodeWithChromium({
+      html: htmlBlue,
+      outDir: separateDir1,
+      width,
+      height,
+      fps,
+      duration,
+      params: { title: "CDP Separate #1" },
+      fontFaceCss,
+      chromeBin,
+    });
+    const sepCount2 = await renderCodeWithChromium({
+      html: htmlCrimson,
+      outDir: separateDir2,
+      width,
+      height,
+      fps,
+      duration,
+      params: { title: "CDP Separate #2" },
+      fontFaceCss,
+      chromeBin,
+    });
+    const separateElapsedMs = performance.now() - tSep0;
+
+    if (sepCount1 !== 3 || sepCount2 !== 3) {
+      throw new Error(`Expected 3 frames each for separate launches, got ${sepCount1}, ${sepCount2}`);
+    }
+    verifyFrames(separateDir1, sepCount1, "separate-1", (bar) => {
+      if (bar[2] <= bar[0]) {
+        throw new Error(`Expected blue-dominant bar pixel, got rgba(${bar.join(",")})`);
+      }
+    });
+    verifyFrames(separateDir2, sepCount2, "separate-2", (bar) => {
+      if (bar[0] <= bar[2]) {
+        throw new Error(`Expected red-dominant bar pixel, got rgba(${bar.join(",")})`);
+      }
+    });
+
+    // Part 2: Two overlays rendered in a single reusable ChromiumRendererSession
+    const sharedDir1 = join(rootDir, "shared-1");
+    const sharedDir2 = join(rootDir, "shared-2");
+    const tShared0 = performance.now();
+    const session = await ChromiumRendererSession.launch({ chromeBin });
+    try {
+      const beforeTargets = await session
+        .getClient()
+        .send<{ targetInfos: Array<{ type: string }> }>("Target.getTargets");
+      const initialPageTargets = beforeTargets.targetInfos.filter((t) => t.type === "page").length;
+
+      const sharedCount1 = await session.renderOverlay({
+        html: htmlBlue,
+        outDir: sharedDir1,
+        width,
+        height,
+        fps,
+        duration,
+        params: { title: "CDP Shared #1" },
+        fontFaceCss,
+      });
+      const sharedCount2 = await renderCodeWithChromium({
+        html: htmlCrimson,
+        outDir: sharedDir2,
+        width,
+        height,
+        fps,
+        duration,
+        params: { title: "CDP Shared #2" },
+        fontFaceCss,
+        session,
+      });
+
+      const afterTargets = await session
+        .getClient()
+        .send<{ targetInfos: Array<{ type: string }> }>("Target.getTargets");
+      const finalPageTargets = afterTargets.targetInfos.filter((t) => t.type === "page").length;
+      if (finalPageTargets !== initialPageTargets) {
+        throw new Error(
+          `Target leak detected: page targets before=${initialPageTargets}, after=${finalPageTargets}`
         );
       }
 
-      console.log(
-        `[cutfile-cdp] frame_${String(i).padStart(6, "0")}.png: ${info.width}x${info.height} RGBA8 (${buf.length} bytes), corner=rgba(${corner.join(",")}), bar=rgba(${bar.join(",")})`
+      if (sharedCount1 !== 3 || sharedCount2 !== 3) {
+        throw new Error(
+          `Expected 3 frames each for shared session, got ${sharedCount1}, ${sharedCount2}`
+        );
+      }
+    } finally {
+      await session.close();
+      // Verify close() is idempotent
+      await session.close();
+    }
+    const sharedElapsedMs = performance.now() - tShared0;
+
+    verifyFrames(sharedDir1, 3, "shared-1", (bar) => {
+      if (bar[2] <= bar[0]) {
+        throw new Error(`Expected blue-dominant bar pixel, got rgba(${bar.join(",")})`);
+      }
+    });
+    verifyFrames(sharedDir2, 3, "shared-2", (bar) => {
+      if (bar[0] <= bar[2]) {
+        throw new Error(`Expected red-dominant bar pixel, got rgba(${bar.join(",")})`);
+      }
+    });
+
+    const speedup = separateElapsedMs / sharedElapsedMs;
+    console.log(
+      `[cutfile-cdp] Timing: 2 separate launches=${separateElapsedMs.toFixed(1)}ms vs 1 shared session (2 overlays)=${sharedElapsedMs.toFixed(1)}ms (${speedup.toFixed(2)}x)`
+    );
+    if (sharedElapsedMs >= separateElapsedMs) {
+      throw new Error(
+        `Expected shared session (${sharedElapsedMs.toFixed(1)}ms) to be faster than 2 separate launches (${separateElapsedMs.toFixed(1)}ms)`
       );
     }
 
     console.log(
-      `[cutfile-cdp] PASS: Rendered ${count} deterministic transparent RGBA PNG frames in ${elapsedMs.toFixed(1)}ms`
+      `[cutfile-cdp] PASS: Verified one-shot & reusable ChromiumRendererSession transparent RGBA PNG rendering`
     );
   } finally {
-    rmSync(outDir, { recursive: true, force: true });
+    rmSync(rootDir, { recursive: true, force: true });
   }
 }
 

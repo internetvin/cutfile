@@ -20,6 +20,7 @@ import {
   join,
   relative as pathRelative,
   resolve as pathResolve,
+  sep as pathSep,
 } from "node:path";
 import { performance } from "node:perf_hooks";
 import {
@@ -151,6 +152,10 @@ export interface ExportBlenderProjectOptions {
   buildBlend?: boolean;
   /** Optional explicit Blender executable path. */
   blenderBin?: string;
+  /** Explicitly allow (`true`) or block (`false`) executing embedded Blender Python recipes when `buildBlend: true`. */
+  trust?: boolean;
+  /** Require explicit trust (`trust: true` or `CUTFILE_TRUST_SCRIPTS=1`) before executing Blender Python recipes when `buildBlend: true`. */
+  requireTrust?: boolean;
 }
 
 export interface ExportBlenderProjectResult {
@@ -176,6 +181,10 @@ export interface RenderBlenderNodeOptions {
   blenderBin?: string;
   /** Persist the external render pointer (`cached_uri` + `sha256`, `blob_sha256 = null`) into `.cut` `locks`. Default: true. */
   writeLock?: boolean;
+  /** Explicitly allow (`true`) or block (`false`) executing embedded Blender Python recipes. */
+  trust?: boolean;
+  /** Require explicit trust (`trust: true` or `CUTFILE_TRUST_SCRIPTS=1`) before executing Blender Python recipes. */
+  requireTrust?: boolean;
 }
 
 export interface RenderBlenderNodeResult {
@@ -278,8 +287,155 @@ export function findBlenderBinary(): string | null {
   return searchPathForBinaries(["blender"]);
 }
 
-function resolveFilePath(uri: string, baseDir: string): string {
-  return isAbsolute(uri) ? uri : pathResolve(baseDir, uri);
+const STDERR_TAIL_MAX_CHARS = 400;
+
+/**
+ * Determine whether executing an embedded Blender Python (`bpy`) script is allowed under the
+ * provided trust options and `CUTFILE_TRUST_SCRIPTS` environment variable.
+ *
+ * Precedence:
+ * 1. Explicit `opts.trust === false` -> NOT trusted (`false`), even if `CUTFILE_TRUST_SCRIPTS=1`.
+ * 2. Explicit `opts.trust === true` or `process.env.CUTFILE_TRUST_SCRIPTS === "1"` -> trusted (`true`).
+ * 3. `opts.requireTrust === true` (without explicit trust) -> NOT trusted (`false`).
+ * 4. Otherwise (backwards-compatible programmatic default) -> allowed (`true`).
+ */
+export function isScriptTrusted(opts?: { trust?: boolean; requireTrust?: boolean }): boolean {
+  if (opts?.trust === false) {
+    return false;
+  }
+  if (opts?.trust === true || process.env.CUTFILE_TRUST_SCRIPTS === "1") {
+    return true;
+  }
+  if (opts?.requireTrust === true) {
+    return false;
+  }
+  return true;
+}
+
+function assertScriptTrusted(
+  opts: { trust?: boolean; requireTrust?: boolean } | undefined,
+  context?: { filePath?: string; nodeId?: string }
+): void {
+  if (isScriptTrusted(opts)) {
+    return;
+  }
+  const cutArg =
+    context?.filePath && context.filePath !== ":memory:" ? context.filePath : "<file.cut>";
+  const nodeArg = context?.nodeId ?? "<node-id>";
+  const reason =
+    opts?.trust === false
+      ? "Blocked execution of embedded Blender Python script (trust: false)."
+      : "Refusing to execute untrusted embedded Blender Python script.";
+  throw new Error(
+    `${reason} Embedded Blender Python scripts execute arbitrary code via bpy. ` +
+      `Inspect the recipe first with: cutfile blender dump ${cutArg} ${nodeArg} ` +
+      `— then re-run with --trust or CUTFILE_TRUST_SCRIPTS=1.`
+  );
+}
+
+/**
+ * Sanitize a node ID for safe use as a filename prefix inside `.cut-renders/`.
+ * Removes NUL bytes, path separators, `..` traversal sequences, leading dashes, and non-portable characters.
+ */
+export function sanitizeRenderNodeId(nodeId: string): string {
+  const cleaned = nodeId
+    .replace(/\0/g, "")
+    .replace(/[^a-zA-Z0-9_-]/g, "_")
+    .replace(/^-+/, "")
+    .slice(0, 128);
+  if (!cleaned || /^[_-]+$/.test(cleaned)) {
+    return "node";
+  }
+  return cleaned;
+}
+
+function extractOutputTail(raw: unknown, maxChars = STDERR_TAIL_MAX_CHARS): string {
+  if (raw === null || raw === undefined) return "";
+  const text = (Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw)).trim();
+  if (!text) return "";
+  if (text.length <= maxChars) return text;
+  return `...${text.slice(-maxChars)}`;
+}
+
+function execToolOrThrow(
+  bin: string,
+  args: string[],
+  label: string,
+  execOpts?: { env?: NodeJS.ProcessEnv }
+): void {
+  try {
+    execFileSync(bin, args, {
+      stdio: "pipe",
+      ...(execOpts?.env ? { env: execOpts.env } : {}),
+    });
+  } catch (err: unknown) {
+    const e = err as {
+      message?: string;
+      status?: number | null;
+      signal?: string | null;
+      code?: string;
+      stderr?: Buffer | string;
+      stdout?: Buffer | string;
+    };
+    const stderrTail = extractOutputTail(e?.stderr);
+    const stdoutTail = !stderrTail ? extractOutputTail(e?.stdout) : "";
+    const exitDetail =
+      typeof e?.status === "number"
+        ? `exit code ${e.status}`
+        : e?.signal
+          ? `signal ${e.signal}`
+          : e?.code
+            ? `error ${e.code}`
+            : e?.message ?? "unknown error";
+    const outputDetail = stderrTail
+      ? `\nstderr (tail): ${stderrTail}`
+      : stdoutTail
+        ? `\nstdout (tail): ${stdoutTail}`
+        : "";
+    throw new Error(`${label} failed (${exitDetail}).${outputDetail}`, { cause: err });
+  }
+}
+
+/**
+ * Resolve a file URI against `baseDir`, rejecting NUL bytes and relative path traversal (`..`)
+ * that escapes `baseDir`.
+ *
+ * Legitimate relative paths inside `baseDir` (e.g. `renders/shot.mov`, `scenes/template.blend`)
+ * and explicitly authored absolute paths are permitted.
+ */
+export function resolveFilePath(
+  uri: string,
+  baseDir: string,
+  opts?: { allowEscapeBaseDir?: boolean; label?: string }
+): string {
+  const label = opts?.label ?? "URI";
+  if (uri.includes("\0") || baseDir.includes("\0")) {
+    throw new Error(`Invalid ${label}: path must not contain NUL bytes`);
+  }
+  const trimmed = uri.trim();
+  if (trimmed.length === 0) {
+    throw new Error(`Invalid ${label}: path must not be empty`);
+  }
+
+  const absBase = pathResolve(baseDir);
+  const resolved = isAbsolute(trimmed) ? pathResolve(trimmed) : pathResolve(absBase, trimmed);
+
+  if (!isAbsolute(trimmed) && opts?.allowEscapeBaseDir !== true) {
+    const rel = pathRelative(absBase, resolved);
+    if (
+      rel === ".." ||
+      rel.startsWith(`..${pathSep}`) ||
+      rel.startsWith("../") ||
+      rel.startsWith("..\\") ||
+      isAbsolute(rel)
+    ) {
+      throw new Error(
+        `Invalid ${label} '${uri}': relative path escapes base directory '${absBase}'`
+      );
+    }
+  }
+
+  return resolved;
 }
 
 function formatStoredUri(filePath: string, baseDir: string): string {
@@ -304,6 +460,12 @@ export function embedBlenderRecipe(
 ): EmbeddedBlenderRecipe {
   if (!opts.id || opts.id.trim().length === 0) {
     throw new Error("embedBlenderRecipe requires a non-empty asset id");
+  }
+  if (opts.blendUri !== undefined && opts.blendUri.includes("\0")) {
+    throw new Error(`embedBlenderRecipe('${opts.id}'): blendUri must not contain NUL bytes`);
+  }
+  if (opts.scriptPath !== undefined && opts.scriptPath.includes("\0")) {
+    throw new Error(`embedBlenderRecipe('${opts.id}'): scriptPath must not contain NUL bytes`);
   }
 
   let scriptSource: string;
@@ -394,7 +556,10 @@ export function extractBlenderRecipe(
   } else if (asset.uri && extname(asset.uri).toLowerCase() === ".py") {
     const effectiveBase =
       baseDir ?? (file.path === ":memory:" ? process.cwd() : dirname(file.path));
-    script = readFileSync(resolveFilePath(asset.uri, effectiveBase), "utf8");
+    script = readFileSync(
+      resolveFilePath(asset.uri, effectiveBase, { label: "recipe script URI" }),
+      "utf8"
+    );
   }
 
   if (script === null) {
@@ -470,7 +635,9 @@ export function listBlenderNodes(
       if (lock.input_hash !== inputHash) {
         lock_status = "stale";
       } else if (lock.cached_uri) {
-        resolved_media_path = resolveFilePath(lock.cached_uri, effectiveBase);
+        resolved_media_path = resolveFilePath(lock.cached_uri, effectiveBase, {
+          label: "cached_uri",
+        });
         lock_status = existsSync(resolved_media_path) ? "locked" : "missing_file";
       } else {
         lock_status = "missing_file";
@@ -728,6 +895,12 @@ export function exportBlenderProject(
   outDir: string,
   opts: ExportBlenderProjectOptions = {}
 ): ExportBlenderProjectResult {
+  if (outDir.includes("\0")) {
+    throw new Error("Invalid outDir: path must not contain NUL bytes");
+  }
+  if (opts.buildBlend) {
+    assertScriptTrusted(opts, { filePath: file.path, nodeId: nodeOrAssetId });
+  }
   const baseDir = opts.baseDir ?? (file.path === ":memory:" ? process.cwd() : dirname(file.path));
   const absOutDir = pathResolve(outDir);
   mkdirSync(absOutDir, { recursive: true });
@@ -789,9 +962,10 @@ export function exportBlenderProject(
   writeFileSync(contextPath, JSON.stringify(context, null, 2) + "\n", "utf8");
   writeFileSync(runnerPath, buildBlenderRunnerScript(), "utf8");
 
-  const blendArg = recipe.blend_uri
-    ? `"${resolveFilePath(recipe.blend_uri, baseDir)}"`
-    : "--factory-startup";
+  const resolvedBlendPath = recipe.blend_uri
+    ? resolveFilePath(recipe.blend_uri, baseDir, { label: "blendUri" })
+    : null;
+  const blendArg = resolvedBlendPath ? `"${resolvedBlendPath}"` : "--factory-startup";
   const command = `blender --background ${blendArg} --python "${runnerPath}"`;
 
   if (opts.buildBlend) {
@@ -802,13 +976,24 @@ export function exportBlenderProject(
       );
     }
     const args = ["--background"];
-    if (recipe.blend_uri) {
-      args.push(resolveFilePath(recipe.blend_uri, baseDir));
+    if (resolvedBlendPath) {
+      args.push(resolvedBlendPath);
     } else {
       args.push("--factory-startup");
     }
     args.push("--python", runnerPath);
-    execFileSync(blenderBin, args, { stdio: "pipe" });
+    execToolOrThrow(
+      blenderBin,
+      args,
+      `Blender build_blend for '${binding.node.id}' (asset '${binding.asset.id}')`,
+      {
+        env: {
+          ...process.env,
+          CUTFILE_CONTEXT_PATH: contextPath,
+          CUTFILE_RECIPE_PATH: recipePath,
+        },
+      }
+    );
   }
 
   return {
@@ -833,6 +1018,9 @@ export function attachBlenderRender(
   mediaPath: string,
   opts: AttachBlenderRenderOptions = {}
 ): LockEntry {
+  if (mediaPath.includes("\0")) {
+    throw new Error("Invalid mediaPath: path must not contain NUL bytes");
+  }
   const baseDir = opts.baseDir ?? (file.path === ":memory:" ? process.cwd() : dirname(file.path));
   const absMediaPath = pathResolve(mediaPath);
   if (!existsSync(absMediaPath)) {
@@ -865,6 +1053,10 @@ export function renderBlenderNode(
   opts: RenderBlenderNodeOptions = {}
 ): RenderBlenderNodeResult {
   const t0 = performance.now();
+  assertScriptTrusted(opts, { filePath: file.path, nodeId });
+  if (opts.outputPath !== undefined && opts.outputPath.includes("\0")) {
+    throw new Error("Invalid outputPath: path must not contain NUL bytes");
+  }
   const baseDir = opts.baseDir ?? (file.path === ":memory:" ? process.cwd() : dirname(file.path));
   const blenderBin = opts.blenderBin ?? findBlenderBinary();
   if (!blenderBin) {
@@ -875,6 +1067,9 @@ export function renderBlenderNode(
 
   const binding = findBlenderNode(file, plan, nodeId, baseDir);
   const recipe = extractBlenderRecipe(file, binding.asset.id, baseDir);
+  const resolvedBlendPath = recipe.blend_uri
+    ? resolveFilePath(recipe.blend_uri, baseDir, { label: "blendUri" })
+    : null;
   const profile = opts.profile ?? "master";
   const workDir = join(
     tmpdir(),
@@ -892,11 +1087,26 @@ export function renderBlenderNode(
   });
 
   const ext = context.transparent ? ".mov" : ".mp4";
-  const defaultOutDir = join(baseDir, ".cut-renders");
-  const safeNodeId = binding.node.id.replace(/[^a-zA-Z0-9_-]/g, "_");
-  const outputPath = opts.outputPath
-    ? pathResolve(opts.outputPath)
-    : join(defaultOutDir, `${safeNodeId}_${binding.input_hash.slice(0, 8)}${ext}`);
+  const absDefaultOutDir = pathResolve(baseDir, ".cut-renders");
+  const safeNodeId = sanitizeRenderNodeId(binding.node.id);
+  const hash8 = binding.input_hash.replace(/[^a-fA-F0-9]/g, "").slice(0, 8) || "00000000";
+  const defaultOutPath = pathResolve(absDefaultOutDir, `${safeNodeId}_${hash8}${ext}`);
+  const relDefaultOut = pathRelative(absDefaultOutDir, defaultOutPath);
+  if (
+    !relDefaultOut ||
+    relDefaultOut === ".." ||
+    relDefaultOut.startsWith(`..${pathSep}`) ||
+    relDefaultOut.startsWith("../") ||
+    relDefaultOut.startsWith("..\\") ||
+    relDefaultOut.includes("/") ||
+    relDefaultOut.includes("\\") ||
+    isAbsolute(relDefaultOut)
+  ) {
+    throw new Error(
+      `Unsafe default render output path derived from node id '${binding.node.id}'`
+    );
+  }
+  const outputPath = opts.outputPath ? pathResolve(opts.outputPath) : defaultOutPath;
 
   try {
     const recipePath = join(workDir, "recipe.py");
@@ -907,21 +1117,25 @@ export function renderBlenderNode(
     writeFileSync(runnerPath, buildBlenderRunnerScript(), "utf8");
 
     const blenderArgs = ["--background"];
-    if (recipe.blend_uri) {
-      blenderArgs.push(resolveFilePath(recipe.blend_uri, baseDir));
+    if (resolvedBlendPath) {
+      blenderArgs.push(resolvedBlendPath);
     } else {
       blenderArgs.push("--factory-startup");
     }
     blenderArgs.push("--python", runnerPath);
 
-    execFileSync(blenderBin, blenderArgs, {
-      stdio: "pipe",
-      env: {
-        ...process.env,
-        CUTFILE_CONTEXT_PATH: contextPath,
-        CUTFILE_RECIPE_PATH: recipePath,
-      },
-    });
+    execToolOrThrow(
+      blenderBin,
+      blenderArgs,
+      `Blender render for node '${binding.node.id}' (asset '${binding.asset.id}')`,
+      {
+        env: {
+          ...process.env,
+          CUTFILE_CONTEXT_PATH: contextPath,
+          CUTFILE_RECIPE_PATH: recipePath,
+        },
+      }
+    );
 
     const renderedPngs = readdirSync(framesDir)
       .filter((f) => f.toLowerCase().endsWith(".png"))
@@ -970,7 +1184,11 @@ export function renderBlenderNode(
         outputPath
       );
     }
-    execFileSync("ffmpeg", ffmpegArgs, { stdio: "pipe" });
+    execToolOrThrow(
+      "ffmpeg",
+      ffmpegArgs,
+      `ffmpeg encode for Blender node '${binding.node.id}'`
+    );
 
     const cachedUri = formatStoredUri(outputPath, baseDir);
     let lock: LockEntry | null = null;

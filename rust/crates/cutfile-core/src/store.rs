@@ -52,6 +52,10 @@ const SNAPSHOT_TABLES: &[&str] = &[
     "locks",
 ];
 
+/// Internal `film.meta` key used across TS, Python, and Rust to persist revision HEAD
+/// without altering the canonical 14-table Cutfile schema.
+const HEAD_REVISION_META_KEY: &str = "__cutfile_head_revision_id";
+
 /// Compute lowercase hex SHA-256 digest of arbitrary bytes.
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -275,6 +279,11 @@ impl Cutfile {
             CutfileError::InvalidData(format!("invalid film fps {fps_num}/{fps_den}"))
         })?;
 
+        let mut meta = parse_json_object(meta_raw)?;
+        if let Some(obj) = meta.as_object_mut() {
+            obj.remove(HEAD_REVISION_META_KEY);
+        }
+
         Ok(FilmConfig {
             id,
             schema_version,
@@ -292,7 +301,7 @@ impl Cutfile {
                 CutfileError::InvalidData(format!("invalid film channels {channels}"))
             })?,
             target_lufs,
-            meta: parse_json_object(meta_raw)?,
+            meta,
         })
     }
 
@@ -544,13 +553,13 @@ impl Cutfile {
         Ok(())
     }
 
-    /// Fetch the most recent lock entry for a node (`ORDER BY locked_at DESC LIMIT 1`).
+    /// Fetch the most recent lock entry for a node (`ORDER BY locked_at DESC, rowid DESC LIMIT 1`).
     pub fn get_latest_lock(&self, node_id: &str) -> Result<Option<LockEntry>, CutfileError> {
         let row_opt = self
             .conn
             .query_row(
                 "SELECT node_id, input_hash, blob_sha256, cached_uri, sha256, locked_at, meta
-                 FROM locks WHERE node_id = ?1 ORDER BY locked_at DESC LIMIT 1",
+                 FROM locks WHERE node_id = ?1 ORDER BY locked_at DESC, rowid DESC LIMIT 1",
                 params![node_id],
                 |row| {
                     Ok((
@@ -913,6 +922,85 @@ impl Cutfile {
         Ok(exists.is_some())
     }
 
+    fn read_persisted_head_revision_id(&self) -> Result<Option<String>, CutfileError> {
+        let meta_raw: Option<Option<String>> = self
+            .conn
+            .query_row("SELECT meta FROM film LIMIT 1", [], |row| row.get(0))
+            .optional()?;
+        let Some(meta_raw) = meta_raw else {
+            return Ok(None);
+        };
+        let meta = parse_json_object(meta_raw)?;
+        Ok(meta
+            .get(HEAD_REVISION_META_KEY)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string))
+    }
+
+    fn write_head_revision_id(&self, rev_id: Option<&str>) -> Result<(), CutfileError> {
+        let row_opt: Option<(String, Option<String>)> = self
+            .conn
+            .query_row("SELECT id, meta FROM film LIMIT 1", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        let Some((film_id, meta_raw)) = row_opt else {
+            return Ok(());
+        };
+        let mut meta = parse_json_object(meta_raw)?;
+        if !meta.is_object() {
+            meta = empty_json_object();
+        }
+        if let Some(obj) = meta.as_object_mut() {
+            match rev_id {
+                Some(id) => {
+                    obj.insert(
+                        HEAD_REVISION_META_KEY.to_string(),
+                        Value::String(id.to_string()),
+                    );
+                }
+                None => {
+                    obj.remove(HEAD_REVISION_META_KEY);
+                }
+            }
+        }
+        let meta_json = serialize_json_object(&meta)?;
+        self.conn.execute(
+            "UPDATE film SET meta = ?1 WHERE id = ?2",
+            params![meta_json, film_id],
+        )?;
+        Ok(())
+    }
+
+    /// Return the persisted head revision ID, falling back to the latest revision row.
+    pub fn get_head_revision_id(&self) -> Result<Option<String>, CutfileError> {
+        if !self.has_revisions_table()? {
+            return Ok(None);
+        }
+        if let Some(persisted) = self.read_persisted_head_revision_id()? {
+            let exists: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM revisions WHERE id = ?1",
+                    params![persisted],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                return Ok(exists);
+            }
+        }
+        self.conn
+            .query_row(
+                "SELECT id FROM revisions ORDER BY rowid DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(CutfileError::from)
+    }
+
     /// List committed revisions ordered newest-first, up to `limit` entries.
     pub fn list_revisions(&self, limit: usize) -> Result<Vec<RevisionSummary>, CutfileError> {
         if !self.has_revisions_table()? {
@@ -921,7 +1009,7 @@ impl Cutfile {
         let mut stmt = self.conn.prepare(
             "SELECT id, parent_id, created_at, author, message, meta
              FROM revisions
-             ORDER BY created_at DESC, rowid DESC
+             ORDER BY rowid DESC
              LIMIT ?1",
         )?;
         let mut rows = stmt.query(params![limit as i64])?;
@@ -947,14 +1035,7 @@ impl Cutfile {
     ) -> Result<RevisionSummary, CutfileError> {
         self.conn.execute_batch(REVISIONS_TABLE_SQL)?;
 
-        let parent_id: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT id FROM revisions ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let parent_id = self.get_head_revision_id()?;
 
         let rev_count: i64 = self
             .conn
@@ -982,11 +1063,28 @@ impl Cutfile {
         let meta = empty_json_object();
         let meta_json = serialize_json_object(&meta)?;
 
-        self.conn.execute(
-            "INSERT INTO revisions (id, parent_id, created_at, author, message, snapshot_json, meta)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, parent_id, created_at, author, message, snapshot_json, meta_json],
-        )?;
+        self.conn.execute_batch("SAVEPOINT cutfile_commit_rev;")?;
+        let commit_res = (|| -> Result<(), CutfileError> {
+            self.conn.execute(
+                "INSERT INTO revisions (id, parent_id, created_at, author, message, snapshot_json, meta)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id, parent_id, created_at, author, message, snapshot_json, meta_json],
+            )?;
+            self.write_head_revision_id(Some(&id))?;
+            Ok(())
+        })();
+        match commit_res {
+            Ok(()) => {
+                self.conn
+                    .execute_batch("RELEASE SAVEPOINT cutfile_commit_rev;")?;
+            }
+            Err(err) => {
+                let _ = self
+                    .conn
+                    .execute_batch("ROLLBACK TO SAVEPOINT cutfile_commit_rev; RELEASE SAVEPOINT cutfile_commit_rev;");
+                return Err(err);
+            }
+        }
 
         Ok(RevisionSummary {
             id,
@@ -1074,7 +1172,19 @@ impl Cutfile {
         self.conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
         let tx_res = (|| -> Result<(), CutfileError> {
             self.conn.execute_batch("BEGIN IMMEDIATE;")?;
-            if let Err(err) = self.restore_graph_tables(snapshot_obj) {
+            let inner = (|| -> Result<(), CutfileError> {
+                self.restore_graph_tables(snapshot_obj)?;
+                self.write_head_revision_id(Some(&id))?;
+                let mut fk_stmt = self.conn.prepare("PRAGMA foreign_key_check")?;
+                let mut fk_rows = fk_stmt.query([])?;
+                if fk_rows.next()?.is_some() {
+                    return Err(CutfileError::InvalidData(format!(
+                        "Foreign key check failed after checkout of revision '{id}'"
+                    )));
+                }
+                Ok(())
+            })();
+            if let Err(err) = inner {
                 let _ = self.conn.execute_batch("ROLLBACK;");
                 return Err(err);
             }
@@ -1095,10 +1205,29 @@ impl Cutfile {
         })
     }
 
+    /// Check out the current head revision's parent_id, or return `Ok(None)` if none exists.
+    pub fn undo_revision(&self) -> Result<Option<RevisionSummary>, CutfileError> {
+        let Some(head_id) = self.get_head_revision_id()? else {
+            return Ok(None);
+        };
+        let parent_id: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT parent_id FROM revisions WHERE id = ?1",
+                params![head_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(Some(parent)) = parent_id else {
+            return Ok(None);
+        };
+        self.checkout_revision(&parent).map(Some)
+    }
+
     fn snapshot_graph_tables(&self) -> Result<Value, CutfileError> {
         let mut root = Map::new();
         for &table in SNAPSHOT_TABLES {
-            let sql = format!("SELECT * FROM {table}");
+            let sql = format!("SELECT * FROM {table} ORDER BY rowid ASC");
             let mut stmt = self.conn.prepare(&sql)?;
             let col_names: Vec<String> = stmt
                 .column_names()
@@ -1111,7 +1240,18 @@ impl Cutfile {
                 let mut obj = Map::with_capacity(col_names.len());
                 for (idx, col_name) in col_names.iter().enumerate() {
                     let vref = row.get_ref(idx)?;
-                    obj.insert(col_name.clone(), sql_value_ref_to_json(vref));
+                    let mut val = sql_value_ref_to_json(vref);
+                    if table == "film" && col_name == "meta" {
+                        if let Value::String(ref raw) = val {
+                            let mut parsed = parse_json_object(Some(raw.clone()))?;
+                            if let Some(m) = parsed.as_object_mut() {
+                                if m.remove(HEAD_REVISION_META_KEY).is_some() {
+                                    val = Value::String(serialize_json_object(&parsed)?);
+                                }
+                            }
+                        }
+                    }
+                    obj.insert(col_name.clone(), val);
                 }
                 table_rows.push(Value::Object(obj));
             }

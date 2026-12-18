@@ -19,6 +19,7 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { compileAudioInRam } from "../ts/compile-audio.ts";
 import { compileVideo } from "../ts/compile-video.ts";
+import { diagnoseCutfile } from "../ts/doctor.ts";
 import { generateFontFaceCSS, injectFontCSSIntoHTML } from "../ts/fonts.ts";
 import { RationalTime } from "../ts/rational.ts";
 import { resolveFilm } from "../ts/resolve.ts";
@@ -32,6 +33,236 @@ const BROWSER_CACHE_DIR =
 const VIDEO_EXTS = new Set([".mp4", ".m4v", ".mov", ".mxf", ".mkv", ".avi", ".mts", ".m2ts", ".webm"]);
 const BROWSER_SAFE_H264_PIX_FMTS = new Set(["yuv420p", "yuvj420p"]);
 const BROWSER_SAFE_AUDIO_CODECS = new Set(["aac", "mp3", "opus", "vorbis", "flac"]);
+
+const HTML_BLOB_CSP =
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src data:; img-src data: blob:; media-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
+const SVG_MEDIA_CSP = "default-src 'none'; style-src 'unsafe-inline';";
+const MAX_CODE_HTML_BYTES = 1024 * 1024; // 1 MiB
+
+const CUTFILE_BRIDGE_SCRIPT_RE = /<script\b[^>]*\bdata-cutfile-bridge\s*=\s*["']true["'][^>]*>[\s\S]*?<\/script>\s*/gi;
+const CUTFILE_BRIDGE_SCRIPT = `<script data-cutfile-bridge="true">
+(function(){
+  window.addEventListener("message", function(ev) {
+    var d = ev && ev.data;
+    if (!d || d.type !== "cutfile:renderFrame") return;
+    try {
+      window.__cutfileNowMs = (Number(d.t) || 0) * 1000;
+      if (typeof window.renderFrame === "function") {
+        window.renderFrame(Number(d.t) || 0, Number(d.duration) || 0, d.params || {});
+      }
+    } catch (err) {
+      // swallow frame error inside sandbox
+    }
+  });
+  function notifyReady() {
+    try { window.parent.postMessage({ type: "cutfile:ready" }, "*"); } catch (e) {}
+  }
+  if (document.readyState === "complete") notifyReady();
+  else window.addEventListener("load", notifyReady);
+})();
+</script>`;
+
+const MEDIA_MIME_BY_EXT: Record<string, string> = {
+  ".mp4": "video/mp4",
+  ".m4v": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+  ".mkv": "video/x-matroska",
+  ".wav": "audio/wav",
+  ".mp3": "audio/mpeg",
+  ".m4a": "audio/mp4",
+  ".aac": "audio/aac",
+  ".ogg": "audio/ogg",
+  ".flac": "audio/flac",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".svg": "image/svg+xml",
+};
+
+function stripCutfileBridge(html: string): string {
+  return html.replace(CUTFILE_BRIDGE_SCRIPT_RE, "");
+}
+
+function injectCutfileBridge(html: string): string {
+  const cleaned = stripCutfileBridge(html);
+  const bodyCloseIdx = cleaned.toLowerCase().lastIndexOf("</body>");
+  if (bodyCloseIdx !== -1) {
+    return `${cleaned.slice(0, bodyCloseIdx)}${CUTFILE_BRIDGE_SCRIPT}\n${cleaned.slice(bodyCloseIdx)}`;
+  }
+  return `${cleaned}\n${CUTFILE_BRIDGE_SCRIPT}`;
+}
+
+function mimeTypeForMediaPath(mediaPath: string): string {
+  return MEDIA_MIME_BY_EXT[extname(mediaPath).toLowerCase()] ?? "application/octet-stream";
+}
+
+function safeDecodeURIComponent(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+function parseStringRecord(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof k === "string" && k.length > 0 && typeof v === "string" && v.length > 0) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function resolveSafeMediaPath(
+  uri: string,
+  baseDir: string
+): { ok: true; path: string } | { ok: false; error: string } {
+  if (uri.includes("\0")) {
+    return { ok: false, error: "Invalid media URI: contains NUL byte" };
+  }
+  const trimmed = uri.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Empty media URI" };
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    return { ok: false, error: "Remote HTTP(S) media URIs cannot be streamed from local disk" };
+  }
+  let resolved: string;
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      resolved = fileURLToPath(trimmed);
+    } catch {
+      return { ok: false, error: "Malformed file:// URI" };
+    }
+  } else {
+    resolved = isAbsolute(trimmed) ? trimmed : pathResolve(baseDir, trimmed);
+  }
+  if (resolved.includes("\0")) {
+    return { ok: false, error: "Invalid resolved media path: contains NUL byte" };
+  }
+  return { ok: true, path: resolved };
+}
+
+function securityHeadersForMediaMime(contentType: string): Record<string, string> {
+  const lower = contentType.toLowerCase();
+  const headers: Record<string, string> = {
+    "X-Content-Type-Options": "nosniff",
+  };
+  if (lower.startsWith("image/svg+xml")) {
+    headers["Content-Security-Policy"] = SVG_MEDIA_CSP;
+    headers["Referrer-Policy"] = "no-referrer";
+  } else if (lower.startsWith("text/html")) {
+    headers["Content-Security-Policy"] = HTML_BLOB_CSP;
+    headers["Referrer-Policy"] = "no-referrer";
+  }
+  return headers;
+}
+
+function streamBufferWithRange(
+  req: IncomingMessage,
+  res: ServerResponse,
+  method: string,
+  buf: Buffer,
+  contentType: string,
+  cacheControl = "no-cache"
+): void {
+  const secHeaders = securityHeadersForMediaMime(contentType);
+  const rangeHeader = req.headers.range;
+  if (rangeHeader && rangeHeader.startsWith("bytes=")) {
+    const [startStr, endStr] = rangeHeader.slice("bytes=".length).split("-");
+    const start = startStr ? Number.parseInt(startStr, 10) : 0;
+    const end = endStr ? Math.min(buf.byteLength - 1, Number.parseInt(endStr, 10)) : buf.byteLength - 1;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= buf.byteLength) {
+      res.writeHead(416, { "Content-Range": `bytes */${buf.byteLength}`, ...secHeaders });
+      res.end();
+      return;
+    }
+    const slice = buf.subarray(start, end + 1);
+    res.writeHead(206, {
+      "Content-Type": contentType,
+      "Accept-Ranges": "bytes",
+      "Content-Range": `bytes ${start}-${end}/${buf.byteLength}`,
+      "Content-Length": String(slice.byteLength),
+      "Cache-Control": cacheControl,
+      ...secHeaders,
+    });
+    res.end(method === "HEAD" ? undefined : slice);
+    return;
+  }
+
+  res.writeHead(200, {
+    "Content-Type": contentType,
+    "Accept-Ranges": "bytes",
+    "Content-Length": String(buf.byteLength),
+    "Cache-Control": cacheControl,
+    ...secHeaders,
+  });
+  res.end(method === "HEAD" ? undefined : buf);
+}
+
+async function streamLocalMediaFile(
+  req: IncomingMessage,
+  res: ServerResponse,
+  method: string,
+  fullPath: string
+): Promise<void> {
+  const streamPath = await resolveBrowserPlayablePath(fullPath);
+  const st = statSync(streamPath);
+  const contentType = mimeTypeForMediaPath(streamPath);
+  const secHeaders = securityHeadersForMediaMime(contentType);
+
+  const rangeHeader = req.headers.range;
+  if (rangeHeader && rangeHeader.startsWith("bytes=")) {
+    const [startStr, endStr] = rangeHeader.slice("bytes=".length).split("-");
+    const start = startStr ? Number.parseInt(startStr, 10) : 0;
+    const end = endStr ? Math.min(st.size - 1, Number.parseInt(endStr, 10)) : st.size - 1;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= st.size) {
+      res.writeHead(416, { "Content-Range": `bytes */${st.size}`, ...secHeaders });
+      res.end();
+      return;
+    }
+    res.writeHead(206, {
+      "Content-Type": contentType,
+      "Accept-Ranges": "bytes",
+      "Content-Range": `bytes ${start}-${end}/${st.size}`,
+      "Content-Length": String(end - start + 1),
+      "Cache-Control": "no-cache",
+      ...secHeaders,
+    });
+    if (method === "HEAD") {
+      res.end();
+    } else {
+      const stream = createReadStream(streamPath, { start, end });
+      stream.on("error", () => {
+        if (!res.writableEnded) res.end();
+      });
+      stream.pipe(res);
+    }
+    return;
+  }
+
+  res.writeHead(200, {
+    "Content-Type": contentType,
+    "Accept-Ranges": "bytes",
+    "Content-Length": String(st.size),
+    "Cache-Control": "public, max-age=3600",
+    ...secHeaders,
+  });
+  if (method === "HEAD") {
+    res.end();
+  } else {
+    const stream = createReadStream(streamPath);
+    stream.on("error", () => {
+      if (!res.writableEnded) res.end();
+    });
+    stream.pipe(res);
+  }
+}
 
 const probeCompatibilityCache = new Map<string, boolean>();
 const inFlightBrowserTranscodes = new Map<string, Promise<string>>();
@@ -199,7 +430,7 @@ function parseCliArgs(argv: string[]): { filePath: string; port: number; host: s
     console.error("Usage: node --no-warnings cutfile/web-inspector/serve.ts <file.cut> [--port 4173] [--host 127.0.0.1]");
     process.exit(1);
   }
-  if (!Number.isFinite(port) || port <= 0 || port > 65535) {
+  if (!Number.isFinite(port) || port < 0 || port > 65535) {
     console.error(`Invalid port: ${port}`);
     process.exit(1);
   }
@@ -516,8 +747,6 @@ const STATIC_ROUTES: Record<string, { file: string; mime: string }> = {
   "/index.html": { file: "index.html", mime: "text/html; charset=utf-8" },
   "/styles.css": { file: "styles.css", mime: "text/css; charset=utf-8" },
   "/player.js": { file: "player.js", mime: "application/javascript; charset=utf-8" },
-  "/app.js": { file: "app.js", mime: "application/javascript; charset=utf-8" },
-  "/live-player.js": { file: "live-player.js", mime: "application/javascript; charset=utf-8" },
 };
 
 const { filePath, port, host } = parseCliArgs(process.argv.slice(2));
@@ -550,7 +779,16 @@ const server = createServer(async (req, res) => {
       return;
     }
 
-    // GET /api/resolve?take=span:take&branch=bp:branch
+    // GET /api/doctor?take=span:take&branch=bp:branch&node=choice:take[&verifyHashes=1]
+    if (method === "GET" && pathname === "/api/doctor") {
+      const resolveOptions = parseResolveOptions(url);
+      const verifyHashesParam = url.searchParams.get("verifyHashes");
+      const verifyHashes = verifyHashesParam === "1" || verifyHashesParam === "true";
+      sendJson(res, 200, diagnoseCutfile(rxd, { resolveOptions, verifyHashes }));
+      return;
+    }
+
+    // GET /api/resolve?take=span:take&branch=bp:branch&node=choice:take
     if (method === "GET" && pathname === "/api/resolve") {
       const t0 = performance.now();
       const opts = parseResolveOptions(url);
@@ -562,7 +800,7 @@ const server = createServer(async (req, res) => {
       return;
     }
 
-    // GET /api/audio?take=span:take&branch=bp:branch
+    // GET /api/audio?take=span:take&branch=bp:branch&node=choice:take
     if ((method === "GET" || method === "HEAD") && pathname === "/api/audio") {
       const opts = parseResolveOptions(url);
       const plan = resolveFilm(rxd, opts);
@@ -609,126 +847,163 @@ const server = createServer(async (req, res) => {
 
     // GET /api/media/:assetId — zero-copy HTTP Byte-Range streaming from external file OR embedded packed blob
     if ((method === "GET" || method === "HEAD") && pathname.startsWith("/api/media/")) {
-      const assetId = decodeURIComponent(pathname.slice("/api/media/".length));
+      const assetId = safeDecodeURIComponent(pathname.slice("/api/media/".length));
+      if (!assetId || assetId.includes("\0")) {
+        sendJson(res, 400, { error: "Invalid asset id" });
+        return;
+      }
       const asset = rxd.getAsset(assetId);
       if (!asset) {
         sendJson(res, 404, { error: `Media asset not found: ${assetId}` });
         return;
       }
-      const chosenUri = asset.proxy_uri || asset.uri;
-      const baseDir = dirname(filePath);
-      const fullPath = chosenUri ? (isAbsolute(chosenUri) ? chosenUri : pathResolve(baseDir, chosenUri)) : null;
+      if ((asset.proxy_uri && asset.proxy_uri.includes("\0")) || (asset.uri && asset.uri.includes("\0"))) {
+        sendJson(res, 400, { error: `Invalid media URI containing NUL byte for asset: ${assetId}` });
+        return;
+      }
 
-      // Fallback to embedded media blob (created by `cutfile pack`) when external file is absent
-      if ((!fullPath || !existsSync(fullPath)) && asset.blob_sha256) {
-        const blob = rxd.getBlob(asset.blob_sha256);
-        if (blob) {
-          const buf = Buffer.from(blob.data);
-          const rangeHeader = req.headers.range;
-          if (rangeHeader && rangeHeader.startsWith("bytes=")) {
-            const [startStr, endStr] = rangeHeader.slice("bytes=".length).split("-");
-            const start = startStr ? Number.parseInt(startStr, 10) : 0;
-            const end = endStr ? Math.min(buf.byteLength - 1, Number.parseInt(endStr, 10)) : buf.byteLength - 1;
-            const slice = buf.subarray(start, end + 1);
-            res.writeHead(206, {
-              "Content-Type": blob.mime || "video/mp4",
-              "Accept-Ranges": "bytes",
-              "Content-Range": `bytes ${start}-${end}/${buf.byteLength}`,
-              "Content-Length": String(slice.byteLength),
-              "Cache-Control": "no-cache",
-            });
-            res.end(method === "HEAD" ? undefined : slice);
+      const baseDir = dirname(filePath);
+      let resolvedFilePath: string | null = null;
+      let lastCandidatePath: string | null = null;
+      for (const candidateUri of [asset.proxy_uri, asset.uri]) {
+        if (!candidateUri) continue;
+        const resolved = resolveSafeMediaPath(candidateUri, baseDir);
+        if (!resolved.ok) {
+          if (resolved.error.includes("NUL")) {
+            sendJson(res, 400, { error: resolved.error });
             return;
           }
-          res.writeHead(200, {
-            "Content-Type": blob.mime || "video/mp4",
-            "Accept-Ranges": "bytes",
-            "Content-Length": String(buf.byteLength),
-            "Cache-Control": "no-cache",
-          });
-          res.end(method === "HEAD" ? undefined : buf);
+          continue;
+        }
+        lastCandidatePath = resolved.path;
+        if (existsSync(resolved.path)) {
+          try {
+            if (statSync(resolved.path).isFile()) {
+              resolvedFilePath = resolved.path;
+              break;
+            }
+          } catch {
+            // ignore unreadable stat
+          }
+        }
+      }
+
+      // Fallback to embedded media blob (created by `cutfile pack`) when external file is absent
+      if (!resolvedFilePath && asset.blob_sha256) {
+        const blob = rxd.getBlob(asset.blob_sha256);
+        if (blob) {
+          streamBufferWithRange(req, res, method, Buffer.from(blob.data), blob.mime || "application/octet-stream");
           return;
         }
       }
 
-      if (!fullPath || !existsSync(fullPath)) {
-        sendJson(res, 404, { error: `Media file missing on disk: ${fullPath ?? assetId}` });
-        return;
-      }
-      const streamPath = await resolveBrowserPlayablePath(fullPath);
-      const st = statSync(streamPath);
-      const ext = extname(streamPath).toLowerCase();
-      const contentType =
-        ext === ".mp4" || ext === ".m4v"
-          ? "video/mp4"
-          : ext === ".mov"
-            ? "video/quicktime"
-            : ext === ".webm"
-              ? "video/webm"
-              : ext === ".wav"
-                ? "audio/wav"
-                : "application/octet-stream";
-
-      const rangeHeader = req.headers.range;
-      if (rangeHeader && rangeHeader.startsWith("bytes=")) {
-        const [startStr, endStr] = rangeHeader.slice("bytes=".length).split("-");
-        const start = startStr ? Number.parseInt(startStr, 10) : 0;
-        const end = endStr ? Math.min(st.size - 1, Number.parseInt(endStr, 10)) : st.size - 1;
-        if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= st.size) {
-          res.writeHead(416, { "Content-Range": `bytes */${st.size}` });
-          res.end();
-          return;
-        }
-        res.writeHead(206, {
-          "Content-Type": contentType,
-          "Accept-Ranges": "bytes",
-          "Content-Range": `bytes ${start}-${end}/${st.size}`,
-          "Content-Length": String(end - start + 1),
-          "Cache-Control": "no-cache",
-        });
-        if (method === "HEAD") {
-          res.end();
-        } else {
-          createReadStream(streamPath, { start, end }).pipe(res);
-        }
+      if (!resolvedFilePath) {
+        sendJson(res, 404, { error: `Media file missing on disk: ${lastCandidatePath ?? assetId}` });
         return;
       }
 
-      res.writeHead(200, {
-        "Content-Type": contentType,
-        "Accept-Ranges": "bytes",
-        "Content-Length": String(st.size),
-        "Cache-Control": "public, max-age=3600",
-      });
-      if (method === "HEAD") {
-        res.end();
-      } else {
-        createReadStream(streamPath).pipe(res);
-      }
+      await streamLocalMediaFile(req, res, method, resolvedFilePath);
       return;
     }
 
-    // GET /api/blob/:sha256 — serves embedded code/HTML graphics right out of .cut
-    if (method === "GET" && pathname.startsWith("/api/blob/")) {
-      const sha = decodeURIComponent(pathname.slice("/api/blob/".length));
+    // GET /api/lock-media/:nodeId — stream a node's latest locked external cached_uri or embedded blob
+    if ((method === "GET" || method === "HEAD") && pathname.startsWith("/api/lock-media/")) {
+      const nodeId = safeDecodeURIComponent(pathname.slice("/api/lock-media/".length));
+      if (!nodeId || nodeId.includes("\0")) {
+        sendJson(res, 400, { error: "Invalid node id" });
+        return;
+      }
+      const lockRow = rxd.db
+        .prepare(
+          `SELECT node_id, blob_sha256, cached_uri FROM locks WHERE node_id = ? ORDER BY locked_at DESC, rowid DESC LIMIT 1`
+        )
+        .get(nodeId) as { node_id: string; blob_sha256: string | null; cached_uri: string | null } | undefined;
+      if (!lockRow) {
+        sendJson(res, 404, { error: `No lock found for node: ${nodeId}` });
+        return;
+      }
+      if (lockRow.cached_uri && lockRow.cached_uri.includes("\0")) {
+        sendJson(res, 400, { error: `Invalid cached_uri containing NUL byte for locked node: ${nodeId}` });
+        return;
+      }
+
+      const baseDir = dirname(filePath);
+      let resolvedCachedPath: string | null = null;
+      if (lockRow.cached_uri) {
+        const resolved = resolveSafeMediaPath(lockRow.cached_uri, baseDir);
+        if (!resolved.ok && resolved.error.includes("NUL")) {
+          sendJson(res, 400, { error: resolved.error });
+          return;
+        }
+        if (resolved.ok && existsSync(resolved.path)) {
+          try {
+            if (statSync(resolved.path).isFile()) {
+              resolvedCachedPath = resolved.path;
+            }
+          } catch {
+            // ignore unreadable stat
+          }
+        }
+      }
+
+      if (resolvedCachedPath) {
+        await streamLocalMediaFile(req, res, method, resolvedCachedPath);
+        return;
+      }
+
+      if (lockRow.blob_sha256) {
+        const blob = rxd.getBlob(lockRow.blob_sha256);
+        if (blob) {
+          streamBufferWithRange(req, res, method, Buffer.from(blob.data), blob.mime || "application/octet-stream");
+          return;
+        }
+      }
+
+      sendJson(res, 404, { error: `Locked media missing for node: ${nodeId}` });
+      return;
+    }
+
+    // GET /api/blob/:sha256 — serves embedded code/HTML graphics right out of .cut (strict CSP + postMessage bridge unless ?raw=1)
+    if ((method === "GET" || method === "HEAD") && pathname.startsWith("/api/blob/")) {
+      const sha = safeDecodeURIComponent(pathname.slice("/api/blob/".length));
+      if (!sha || sha.includes("\0")) {
+        sendJson(res, 400, { error: "Invalid blob sha256" });
+        return;
+      }
       const blob = rxd.getBlob(sha);
       if (!blob) {
         sendJson(res, 404, { error: `Blob not found: ${sha}` });
         return;
       }
       let payload: Buffer = Buffer.from(blob.data);
-      if (blob.mime.startsWith("text/html")) {
-        const fontCss = generateFontFaceCSS(rxd);
-        if (fontCss) {
-          payload = Buffer.from(injectFontCSSIntoHTML(payload.toString("utf8"), fontCss), "utf8");
-        }
-      }
-      res.writeHead(200, {
+      const isHtml = blob.mime.toLowerCase().startsWith("text/html");
+      const isRaw = url.searchParams.get("raw") === "1";
+
+      const headers: Record<string, string> = {
         "Content-Type": blob.mime,
-        "Content-Length": String(payload.byteLength),
         "Cache-Control": "no-store",
-      });
-      res.end(payload);
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+      };
+
+      if (isHtml) {
+        headers["Content-Security-Policy"] = HTML_BLOB_CSP;
+        if (!isRaw) {
+          let html = payload.toString("utf8");
+          const fontCss = generateFontFaceCSS(rxd);
+          if (fontCss) {
+            html = injectFontCSSIntoHTML(html, fontCss);
+          }
+          html = injectCutfileBridge(html);
+          payload = Buffer.from(html, "utf8");
+        }
+      } else if (blob.mime.toLowerCase().startsWith("image/svg+xml")) {
+        headers["Content-Security-Policy"] = SVG_MEDIA_CSP;
+      }
+
+      headers["Content-Length"] = String(payload.byteLength);
+      res.writeHead(200, headers);
+      res.end(method === "HEAD" ? undefined : payload);
       return;
     }
 
@@ -802,18 +1077,9 @@ const server = createServer(async (req, res) => {
     if (method === "POST" && pathname === "/api/render") {
       const rawBody = await readRequestBody(req);
       const body = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
-      const takeOverrides =
-        body.takeOverrides && typeof body.takeOverrides === "object" && !Array.isArray(body.takeOverrides)
-          ? (body.takeOverrides as Record<string, string>)
-          : {};
-      const branchOverrides =
-        body.branchOverrides && typeof body.branchOverrides === "object" && !Array.isArray(body.branchOverrides)
-          ? (body.branchOverrides as Record<string, string>)
-          : {};
-      const nodeOverrides =
-        body.nodeOverrides && typeof body.nodeOverrides === "object" && !Array.isArray(body.nodeOverrides)
-          ? (body.nodeOverrides as Record<string, string>)
-          : {};
+      const takeOverrides = parseStringRecord(body.takeOverrides);
+      const branchOverrides = parseStringRecord(body.branchOverrides);
+      const nodeOverrides = parseStringRecord(body.nodeOverrides);
       const profile = body.profile === "master" ? "master" : "proxy";
 
       const plan = resolveFilm(rxd, { takeOverrides, branchOverrides, nodeOverrides });
@@ -842,17 +1108,28 @@ const server = createServer(async (req, res) => {
 
     // GET /api/export/:name — serve exported MP4
     if (method === "GET" && pathname.startsWith("/api/export/")) {
-      const name = basename(decodeURIComponent(pathname.slice("/api/export/".length)));
+      const decoded = safeDecodeURIComponent(pathname.slice("/api/export/".length));
+      if (!decoded || decoded.includes("\0")) {
+        sendJson(res, 400, { error: "Invalid export name" });
+        return;
+      }
+      const name = basename(decoded);
+      if (!name || name === "." || name === "..") {
+        sendJson(res, 400, { error: "Invalid export name" });
+        return;
+      }
       const fullPath = join(tmpdir(), "cutfile-exports", name);
       if (!existsSync(fullPath)) {
         sendJson(res, 404, { error: "Export not found" });
         return;
       }
       const st = statSync(fullPath);
+      const safeFilename = name.replace(/["\r\n]/g, "_");
       res.writeHead(200, {
         "Content-Type": "video/mp4",
         "Content-Length": String(st.size),
-        "Content-Disposition": `inline; filename="${name}"`,
+        "Content-Disposition": `inline; filename="${safeFilename}"`,
+        "X-Content-Type-Options": "nosniff",
       });
       createReadStream(fullPath).pipe(res);
       return;
@@ -860,12 +1137,22 @@ const server = createServer(async (req, res) => {
 
     // POST /api/blob/update { assetId, html } — live-edit an embedded code graphic directly inside .cut
     if (method === "POST" && pathname === "/api/blob/update") {
-      const rawBody = await readRequestBody(req);
+      const rawBody = await readRequestBody(req, MAX_CODE_HTML_BYTES + 65536);
       const body = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
-      const assetId = typeof body.assetId === "string" ? body.assetId : "";
-      const html = typeof body.html === "string" ? body.html : "";
-      if (!assetId || !html) {
+      const assetId = typeof body.assetId === "string" ? body.assetId.trim() : "";
+      const rawHtml = typeof body.html === "string" ? body.html : "";
+      if (!assetId || rawHtml.length === 0) {
         sendJson(res, 400, { error: "Missing assetId or html" });
+        return;
+      }
+      const html = stripCutfileBridge(rawHtml);
+      if (html.trim().length === 0) {
+        sendJson(res, 400, { error: "Code HTML cannot be empty" });
+        return;
+      }
+      const byteLength = Buffer.byteLength(html, "utf8");
+      if (byteLength > MAX_CODE_HTML_BYTES) {
+        sendJson(res, 413, { error: `Code HTML exceeds maximum allowed size (${MAX_CODE_HTML_BYTES} bytes)` });
         return;
       }
       const existing = rxd.getAsset(assetId);
@@ -880,28 +1167,19 @@ const server = createServer(async (req, res) => {
         ok: true,
         assetId,
         blob_sha256: newSha,
-        byte_length: Buffer.byteLength(html, "utf8"),
+        byte_length: byteLength,
         inspect: buildInspectPayload(rxd),
       });
       return;
     }
 
-    // POST /api/commit { takeOverrides, branchOverrides }
+    // POST /api/commit { takeOverrides, branchOverrides, nodeOverrides }
     if (method === "POST" && pathname === "/api/commit") {
       const rawBody = await readRequestBody(req);
       const body = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
-      const takeOverrides =
-        body.takeOverrides && typeof body.takeOverrides === "object" && !Array.isArray(body.takeOverrides)
-          ? (body.takeOverrides as Record<string, string>)
-          : {};
-      const branchOverrides =
-        body.branchOverrides && typeof body.branchOverrides === "object" && !Array.isArray(body.branchOverrides)
-          ? (body.branchOverrides as Record<string, string>)
-          : {};
-      const nodeOverrides =
-        body.nodeOverrides && typeof body.nodeOverrides === "object" && !Array.isArray(body.nodeOverrides)
-          ? (body.nodeOverrides as Record<string, string>)
-          : {};
+      const takeOverrides = parseStringRecord(body.takeOverrides);
+      const branchOverrides = parseStringRecord(body.branchOverrides);
+      const nodeOverrides = parseStringRecord(body.nodeOverrides);
 
       const committedTakes: Record<string, string> = {};
       const committedBranches: Record<string, string> = {};
@@ -1016,12 +1294,15 @@ const server = createServer(async (req, res) => {
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const status =
-      message.includes("not found") ||
-      message.includes("does not exist") ||
-      message.includes("No previous") ||
-      message.includes("Nothing to undo")
-        ? 400
-        : 500;
+      message === "Request body too large"
+        ? 413
+        : err instanceof SyntaxError ||
+            message.includes("not found") ||
+            message.includes("does not exist") ||
+            message.includes("No previous") ||
+            message.includes("Nothing to undo")
+          ? 400
+          : 500;
     sendJson(res, status, { error: message });
   }
 });
@@ -1046,6 +1327,8 @@ process.on("SIGTERM", () => shutdown("SIGTERM"));
 
 server.listen(port, host, () => {
   const film = rxd.getFilm();
+  const addr = server.address();
+  const actualPort = typeof addr === "object" && addr ? addr.port : port;
   console.log(`[Cutfile Inspector] Serving ${basename(filePath)} (${film.id})`);
-  console.log(`[Cutfile Inspector] Open http://${host}:${port}`);
+  console.log(`[Cutfile Inspector] Open http://${host}:${actualPort}`);
 });

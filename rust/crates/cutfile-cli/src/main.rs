@@ -629,21 +629,12 @@ fn run(cmd: Command) -> Result<(), String> {
         Command::Undo { file, json } => {
             let rxd = Cutfile::open_read_write(&file)
                 .map_err(|e| format!("failed to open '{}': {e}", file.display()))?;
-            let revisions = rxd
-                .list_revisions(2)
-                .map_err(|e| format!("failed to list revisions in '{}': {e}", file.display()))?;
-            let target_id = if revisions.is_empty() {
-                return Err(format!("no revisions found in '{}'", file.display()));
-            } else if let Some(parent_id) = &revisions[0].parent_id {
-                parent_id.clone()
-            } else if revisions.len() >= 2 {
-                revisions[1].id.clone()
-            } else {
-                revisions[0].id.clone()
+            let Some(rev) = rxd
+                .undo_revision()
+                .map_err(|e| format!("failed to undo '{}': {e}", file.display()))?
+            else {
+                return Err(format!("nothing to undo in '{}'", file.display()));
             };
-            let rev = rxd
-                .checkout_revision(&target_id)
-                .map_err(|e| format!("failed to undo to '{target_id}': {e}"))?;
             if json {
                 let out = serde_json::to_string_pretty(&rev)
                     .map_err(|e| format!("failed to serialize revision: {e}"))?;
@@ -806,17 +797,30 @@ mod tests {
 
     #[test]
     fn parses_audio_and_info_commands() {
-        let audio = parse_args(&s(&["audio", "film.cut", "out.wav", "--take", "s1=t3"])).unwrap();
+        let audio = parse_args(&s(&[
+            "audio",
+            "film.cut",
+            "out.wav",
+            "--take",
+            "s1=t3",
+            "--node=choice_music=alt_mix",
+        ]))
+        .unwrap();
         assert!(matches!(
             audio,
-            Command::Audio { ref file, ref out, .. }
-            if file == &PathBuf::from("film.cut") && out == &PathBuf::from("out.wav")
+            Command::Audio { ref file, ref out, ref options }
+            if file == &PathBuf::from("film.cut")
+                && out == &PathBuf::from("out.wav")
+                && options.take_overrides.get("s1").map(String::as_str) == Some("t3")
+                && options.node_overrides.get("choice_music").map(String::as_str) == Some("alt_mix")
         ));
 
-        let info = parse_args(&s(&["info", "film.cut"])).unwrap();
+        let info = parse_args(&s(&["info", "film.cut", "--node", "choice_gfx=t2"])).unwrap();
         assert!(matches!(
             info,
-            Command::Info { ref file, .. } if file == &PathBuf::from("film.cut")
+            Command::Info { ref file, ref options }
+            if file == &PathBuf::from("film.cut")
+                && options.node_overrides.get("choice_gfx").map(String::as_str) == Some("t2")
         ));
     }
 

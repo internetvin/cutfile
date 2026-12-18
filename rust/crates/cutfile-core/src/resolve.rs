@@ -458,7 +458,7 @@ impl<'a> WalkState<'a> {
         let span_start = self.resolved_spans[span_idx].start;
         let span_end = self.resolved_spans[span_idx].end;
 
-        if let Some(ev_id) = event_id {
+        if let Some(ev_id) = event_id.filter(|s| !s.is_empty()) {
             if let Some(ev) = self.file.get_event(ev_id)? {
                 let media_info = find_media_node_for_asset(
                     &self.resolved_spans[span_idx].nodes,
@@ -619,7 +619,11 @@ pub fn resolve_film(
                 ))
             })?;
             start_time + dur
-        } else if let Some(ref end_ref_span_id) = row.end_ref_span_id {
+        } else if let Some(end_ref_span_id) = row
+            .end_ref_span_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
             let end_offset = RationalTime::try_new(row.end_offset_num, row.end_offset_den)
                 .ok_or_else(|| {
                     CutfileError::InvalidData(format!(
@@ -677,9 +681,18 @@ pub fn resolve_film(
         });
     }
 
-    // Total film duration covers main sequence and any trailing overlays (e.g. L-cut tails)
+    // Total film duration covers main sequence and any trailing media/code overlays (not global color-grade passes)
     let mut total_duration = state.cursor;
     for ov in &resolved_overlays {
+        if ov.node.kind == NodeKind::Op
+            && ov
+                .node
+                .op_name
+                .as_deref()
+                .is_some_and(|op| op.starts_with("color."))
+        {
+            continue;
+        }
         if ov.end > total_duration {
             total_duration = ov.end;
         }

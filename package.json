@@ -8,12 +8,11 @@
     "node": ">=22.13.0"
   },
   "bin": {
-    "cutfile": "./bin/cutfile.mjs",
     "cutfile": "./bin/cutfile.mjs"
   },
   "scripts": {
-    "demo": "node --no-warnings ./bin/cutfile.mjs demo",
-    "test": "node --no-warnings ./bin/cutfile.mjs test"
+    "test": "node --no-warnings ./bin/cutfile.mjs test",
+    "test:ai": "node --no-warnings ./tests/ai-harness/run-all.ts"
   },
   "keywords": [
     "video",
@@ -22,7 +21,6 @@
     "ai-filmmaking",
     "sqlite",
     "computational-film",
-    "cutfile",
     "cutfile"
   ]
 }

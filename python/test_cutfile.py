@@ -578,6 +578,113 @@ class TestRevisions(unittest.TestCase):
                 self.assertEqual(len(f_rw.list_revisions()), 1)
                 self.assertEqual(f_rw.list_revisions()[0]["id"], rev["id"])
 
+    def test_head_revision_persistence_multistep_undo_and_branching_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cut_path = Path(tmpdir) / "multistep_undo.cut"
+            with Cutfile.create(cut_path, film_id="undo_film", meta={"title": "Clean"}) as f:
+                self.assertIsNone(f.get_head_revision_id())
+                f.put_span("s1", "t1")
+                f.put_take("s1", "t1", (2, 1), [NodeSpec(id="n1", kind="card")])
+                f.put_take("s1", "t2", (4, 1), [NodeSpec(id="n2", kind="card")])
+                f.put_take("s1", "t3", (6, 1), [NodeSpec(id="n3", kind="card")])
+                f.append_sequence_item("seq_main", "span", "s1")
+
+                rev1 = f.commit_revision("v1")
+                self.assertEqual(f.get_head_revision_id(), rev1["id"])
+                self.assertEqual(f.get_film().meta, {"title": "Clean"})
+
+                f.set_active_take("s1", "t2")
+                rev2 = f.commit_revision("v2")
+                self.assertEqual(rev2["parent_id"], rev1["id"])
+                self.assertEqual(f.get_head_revision_id(), rev2["id"])
+
+                f.set_active_take("s1", "t3")
+                rev3 = f.commit_revision("v3")
+                self.assertEqual(rev3["parent_id"], rev2["id"])
+                self.assertEqual(f.get_head_revision_id(), rev3["id"])
+
+                # Snapshot film.meta must NOT contain internal head marker
+                snap_row = f.conn.execute(
+                    "SELECT snapshot_json FROM revisions WHERE id = ?",
+                    (rev3["id"],),
+                ).fetchone()
+                snap = json.loads(snap_row["snapshot_json"])
+                snap_film_meta = json.loads(snap["film"][0]["meta"])
+                self.assertNotIn("__cutfile_head_revision_id", snap_film_meta)
+                self.assertEqual(snap_film_meta, {"title": "Clean"})
+
+            # Reopen and undo step 1: rev3 -> rev2
+            with Cutfile.open(cut_path, read_only=False) as f:
+                self.assertEqual(f.get_head_revision_id(), rev3["id"])
+                self.assertEqual(f.get_film().meta, {"title": "Clean"})
+                u1 = f.undo_revision()
+                self.assertIsNotNone(u1)
+                assert u1 is not None
+                self.assertEqual(u1["id"], rev2["id"])
+                self.assertEqual(f.get_head_revision_id(), rev2["id"])
+                self.assertEqual(resolve_film(f)["duration"], [4, 1])
+
+            # Reopen again and undo step 2: rev2 -> rev1
+            with Cutfile.open(cut_path, read_only=False) as f:
+                self.assertEqual(f.get_head_revision_id(), rev2["id"])
+                u2 = f.undo_revision()
+                self.assertIsNotNone(u2)
+                assert u2 is not None
+                self.assertEqual(u2["id"], rev1["id"])
+                self.assertEqual(f.get_head_revision_id(), rev1["id"])
+                self.assertEqual(resolve_film(f)["duration"], [2, 1])
+                # Further undo at root returns None
+                self.assertIsNone(f.undo_revision())
+
+                # Commit from checked-out rev1 must link parent_id to rev1 (not rev3)
+                f.set_active_take("s1", "t2")
+                rev4 = f.commit_revision("branched from v1")
+                self.assertEqual(rev4["parent_id"], rev1["id"])
+                self.assertEqual(f.get_head_revision_id(), rev4["id"])
+                self.assertEqual(f.get_film().meta, {"title": "Clean"})
+
+    def test_gc_blobs_respects_live_and_revision_references(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cut_path = Path(tmpdir) / "gc_test.cut"
+            with Cutfile.create(cut_path, film_id="gc_film") as f:
+                live_sha = f.put_blob(b"live-asset-bytes", "text/plain")
+                rev_only_sha = f.put_blob(b"revision-only-bytes", "text/plain")
+                orphan_sha = f.put_blob(b"orphan-garbage-bytes", "text/plain")
+
+                f.put_asset("A_LIVE", "code", blob_sha256=live_sha, engine="html_canvas")
+                f.put_asset("A_TEMP", "code", blob_sha256=rev_only_sha, engine="html_canvas")
+                f.commit_revision("with temp asset")
+
+                # Remove A_TEMP from live assets (remains referenced only in revision snapshot)
+                f.conn.execute("DELETE FROM assets WHERE id = 'A_TEMP'")
+
+                # Dry-run with include_revisions=True reports only orphan_sha
+                dry = f.gc_blobs(include_revisions=True, vacuum=True, dry_run=True)
+                self.assertEqual(dry["total_blobs"], 3)
+                self.assertEqual(dry["referenced_blobs"], 2)
+                self.assertEqual(dry["removed_blobs"], 1)
+                self.assertEqual(dry["reclaimed_bytes"], len(b"orphan-garbage-bytes"))
+                self.assertTrue(dry["dry_run"])
+                self.assertIsNotNone(f.get_blob(orphan_sha))
+
+                # Actual GC with include_revisions=True deletes orphan, keeps live & rev_only
+                res1 = f.gc_blobs(include_revisions=True, vacuum=True, dry_run=False)
+                self.assertEqual(res1["removed_blobs"], 1)
+                self.assertEqual(res1["referenced_blobs"], 2)
+                self.assertFalse(res1["dry_run"])
+                self.assertIsNone(f.get_blob(orphan_sha))
+                self.assertIsNotNone(f.get_blob(live_sha))
+                self.assertIsNotNone(f.get_blob(rev_only_sha))
+
+                # GC with include_revisions=False reclaims rev_only_sha too
+                res2 = f.gc_blobs(include_revisions=False, vacuum=True, dry_run=False)
+                self.assertEqual(res2["total_blobs"], 2)
+                self.assertEqual(res2["referenced_blobs"], 1)
+                self.assertEqual(res2["removed_blobs"], 1)
+                self.assertEqual(res2["reclaimed_bytes"], len(b"revision-only-bytes"))
+                self.assertIsNone(f.get_blob(rev_only_sha))
+                self.assertIsNotNone(f.get_blob(live_sha))
+
 
 class TestSyntheticFilmParity(unittest.TestCase):
     def setUp(self) -> None:
@@ -670,6 +777,88 @@ class TestSyntheticFilmParity(unittest.TestCase):
             self.assertEqual(branch_b_plan["branch_choices"][0]["branch_id"], "branch_b")
             branch_b_gfx = next(o for o in branch_b_plan["overlays"] if o["overlay_id"] == "ov_title_gfx")
             self.assertEqual(branch_b_gfx["start"], [17, 5])
+
+    def test_color_overlay_excluded_from_total_duration_and_choice_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cut_path = Path(tmpdir) / "color_and_choice.cut"
+            with Cutfile.create(cut_path, film_id="color_choice_film") as f:
+                f.put_span("s1", "t1")
+                f.put_take(
+                    "s1",
+                    "t1",
+                    (3, 1),
+                    [
+                        NodeSpec(
+                            id="choice_card",
+                            kind="choice",
+                            params={"active": "take_a", "label": "Title Style"},
+                            inputs=[
+                                NodeSpec(id="take_a", kind="card", params={"title": "Style A"}, meta={"label": "A"}),
+                                NodeSpec(id="take_b", kind="card", params={"title": "Style B"}),
+                            ],
+                        )
+                    ],
+                )
+                f.append_sequence_item("seq_main", "span", "s1")
+                # Global color grade overlay extending way past 3s (999s) must NOT inflate film duration
+                f.put_overlay(
+                    OverlaySpec(
+                        id="ov_grade",
+                        layer=99,
+                        start_ref_span_id="s1",
+                        duration=RationalTime(999, 1),
+                        node=NodeSpec(
+                            id="n_grade",
+                            kind="op",
+                            layer=99,
+                            op_name="color.grade",
+                            params={"exposure": 0.2},
+                        ),
+                    )
+                )
+                # Commit revision to confirm __cutfile_head_revision_id stays stripped from resolved plan meta
+                f.commit_revision("baseline with grade and choice")
+
+            with Cutfile.open(cut_path, read_only=True) as f:
+                plan = resolve_film(f)
+                self.assertEqual(plan["duration"], [3, 1])
+                self.assertEqual(plan["meta"], {})
+                self.assertEqual(len(plan["node_choices"]), 1)
+                self.assertEqual(plan["node_choices"][0]["active_take_id"], "take_a")
+                self.assertEqual(plan["spans"][0]["nodes"][0]["id"], "take_a")
+                self.assertEqual(plan["spans"][0]["nodes"][0]["meta"]["choice_node_id"], "choice_card")
+                self.assertEqual(plan["spans"][0]["nodes"][0]["meta"]["choice_take_id"], "take_a")
+
+                plan_ov = resolve_film(f, node_overrides={"choice_card": "take_b"})
+                self.assertEqual(plan_ov["node_choices"][0]["active_take_id"], "take_b")
+                self.assertEqual(plan_ov["spans"][0]["nodes"][0]["id"], "take_b")
+
+                if TS_CLI_PATH.exists() and shutil.which("node") is not None:
+                    ts_proc = subprocess.run(
+                        ["node", str(TS_CLI_PATH), "resolve", str(cut_path)],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(plan, json.loads(ts_proc.stdout))
+                    ts_ov_proc = subprocess.run(
+                        [
+                            "node",
+                            "--input-type=module",
+                            "-e",
+                            (
+                                f"import {{ Cutfile }} from {json.dumps(str(REPO_CUTFILE_DIR / 'ts' / 'store.ts'))};"
+                                f"import {{ resolveFilm }} from {json.dumps(str(REPO_CUTFILE_DIR / 'ts' / 'resolve.ts'))};"
+                                f"const f = Cutfile.open({json.dumps(str(cut_path))}, {{ readOnly: true }});"
+                                "try { console.log(JSON.stringify(resolveFilm(f, { nodeOverrides: { choice_card: 'take_b' } }))); }"
+                                "finally { f.close(); }"
+                            ),
+                        ],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(plan_ov, json.loads(ts_ov_proc.stdout))
 
     def test_cli_resolve_entrypoint(self) -> None:
         cli_script = str(THIS_DIR / "cutfile.py")

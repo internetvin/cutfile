@@ -2,6 +2,8 @@ import { RationalTime } from "./rational.ts";
 import type { Cutfile } from "./store.ts";
 import type {
   AnchorEdge,
+  EventInterval,
+  LockEntry,
   MetaObject,
   ResolvedBranchChoice,
   ResolvedNode,
@@ -14,6 +16,7 @@ import type {
 
 function parseJson<T>(raw: unknown, fallback: T): T {
   if (typeof raw !== "string" || raw.length === 0) return fallback;
+  if (raw === "{}") return {} as T;
   return JSON.parse(raw) as T;
 }
 
@@ -54,14 +57,142 @@ export function resolveFilm(file: Cutfile, options: ResolveOptions = {}): Resolv
   const resolvedSpans: ResolvedSpan[] = [];
   const spanMap = new Map<string, ActiveSpanContext>();
 
+  // Bulk-load small graph tables once to eliminate N+1 SQLite queries
+  const seqItemsBySeq = new Map<string, { item_kind: string; item_id: string }[]>();
+  const allSeqItems = db
+    .prepare(`SELECT sequence_id, item_kind, item_id FROM sequence_items ORDER BY sequence_id ASC, ord ASC`)
+    .all() as { sequence_id: string; item_kind: string; item_id: string }[];
+  for (const row of allSeqItems) {
+    const seqId = String(row.sequence_id);
+    let list = seqItemsBySeq.get(seqId);
+    if (!list) {
+      list = [];
+      seqItemsBySeq.set(seqId, list);
+    }
+    list.push({ item_kind: String(row.item_kind), item_id: String(row.item_id) });
+  }
+
+  const spansById = new Map<string, Record<string, unknown>>();
+  for (const row of db.prepare(`SELECT * FROM spans`).all() as Record<string, unknown>[]) {
+    spansById.set(String(row.id), row);
+  }
+
+  const takesByKey = new Map<string, Record<string, unknown>>();
+  for (const row of db.prepare(`SELECT * FROM takes`).all() as Record<string, unknown>[]) {
+    takesByKey.set(`${String(row.span_id)}\0${String(row.id)}`, row);
+  }
+
+  const branchPointsById = new Map<string, Record<string, unknown>>();
+  for (const row of db.prepare(`SELECT * FROM branch_points`).all() as Record<string, unknown>[]) {
+    branchPointsById.set(String(row.id), row);
+  }
+
+  const branchesByBp = new Map<string, { id: string; sequence_id: string }[]>();
+  const allBranches = db
+    .prepare(`SELECT branch_point_id, id, sequence_id FROM branches ORDER BY branch_point_id ASC, id ASC`)
+    .all() as { branch_point_id: string; id: string; sequence_id: string }[];
+  for (const row of allBranches) {
+    const bpId = String(row.branch_point_id);
+    let list = branchesByBp.get(bpId);
+    if (!list) {
+      list = [];
+      branchesByBp.set(bpId, list);
+    }
+    list.push({ id: String(row.id), sequence_id: String(row.sequence_id) });
+  }
+
+  const takeNodesByKey = new Map<string, Record<string, unknown>[]>();
+  const overlayNodesById = new Map<string, Record<string, unknown>[]>();
+  const childNodesByParent = new Map<string, Record<string, unknown>[]>();
+  const allNodes = db.prepare(`SELECT * FROM nodes`).all() as Record<string, unknown>[];
+  for (const row of allNodes) {
+    const ownerKind = row.owner_kind;
+    if (ownerKind === "take") {
+      const key = `${String(row.span_id)}\0${String(row.take_id)}`;
+      let list = takeNodesByKey.get(key);
+      if (!list) {
+        list = [];
+        takeNodesByKey.set(key, list);
+      }
+      list.push(row);
+    } else if (ownerKind === "overlay") {
+      const key = String(row.overlay_id);
+      let list = overlayNodesById.get(key);
+      if (!list) {
+        list = [];
+        overlayNodesById.set(key, list);
+      }
+      list.push(row);
+    } else if (ownerKind === "node") {
+      const key = String(row.parent_node_id);
+      let list = childNodesByParent.get(key);
+      if (!list) {
+        list = [];
+        childNodesByParent.set(key, list);
+      }
+      list.push(row);
+    }
+  }
+  const sortByOrd = (a: Record<string, unknown>, b: Record<string, unknown>): number =>
+    Number(a.ord) - Number(b.ord);
+  for (const list of takeNodesByKey.values()) {
+    if (list.length > 1) list.sort(sortByOrd);
+  }
+  for (const list of overlayNodesById.values()) {
+    if (list.length > 1) list.sort(sortByOrd);
+  }
+  for (const list of childNodesByParent.values()) {
+    if (list.length > 1) list.sort(sortByOrd);
+  }
+
+  const latestLockByNode = new Map<string, LockEntry>();
+  const allLocks = db
+    .prepare(`SELECT * FROM locks ORDER BY locked_at DESC, rowid DESC`)
+    .all() as Record<string, unknown>[];
+  for (const row of allLocks) {
+    const nodeId = String(row.node_id);
+    if (!latestLockByNode.has(nodeId)) {
+      latestLockByNode.set(nodeId, {
+        node_id: nodeId,
+        input_hash: String(row.input_hash),
+        blob_sha256: (row.blob_sha256 as string | null) ?? null,
+        cached_uri: (row.cached_uri as string | null) ?? null,
+        sha256: String(row.sha256),
+        locked_at: String(row.locked_at),
+        meta: parseJson<MetaObject>(row.meta, {}),
+      });
+    }
+  }
+
+  // Hoist single prepared statement + local cache for indexed O(log N) event lookups (never bulk-load events)
+  const getEventStmt = db.prepare(`SELECT * FROM events WHERE id = ?`);
+  const eventCache = new Map<string, EventInterval | null>();
+  const getEvent = (eventId: string): EventInterval | null => {
+    if (eventCache.has(eventId)) {
+      return eventCache.get(eventId)!;
+    }
+    const row = getEventStmt.get(eventId) as Record<string, unknown> | undefined;
+    const ev: EventInterval | null = row
+      ? {
+          id: String(row.id),
+          asset_id: String(row.asset_id),
+          kind: String(row.kind),
+          label: String(row.label),
+          in: { num: Number(row.in_num), den: Number(row.in_den) },
+          out: { num: Number(row.out_num), den: Number(row.out_den) },
+          meta: parseJson<MetaObject>(row.meta, {}),
+        }
+      : null;
+    eventCache.set(eventId, ev);
+    return ev;
+  };
+
   const loadNodeTree = (row: Record<string, unknown>): ResolvedNode => {
     const id = String(row.id);
     const kind = row.kind as ResolvedNode["kind"];
     const params = parseJson<Record<string, unknown>>(row.params, {});
     const meta = parseJson<MetaObject>(row.meta, {});
-    const children = db
-      .prepare(`SELECT * FROM nodes WHERE owner_kind = 'node' AND parent_node_id = ? ORDER BY ord ASC`)
-      .all(id) as Record<string, unknown>[];
+    const children = childNodesByParent.get(id) ?? [];
 
     // Universal Take Stack (`kind = 'choice'`): unwrap transparently to its active child take
     if (kind === "choice" && children.length > 0) {
@@ -126,7 +257,7 @@ export function resolveFilm(file: Cutfile, options: ResolveOptions = {}): Resolv
       op_name: (row.op_name as string | null) ?? null,
       params,
       inputs: children.map(loadNodeTree),
-      lock: file.getLatestLock(id),
+      lock: latestLockByNode.get(id) ?? null,
       meta,
     };
   };
@@ -140,24 +271,18 @@ export function resolveFilm(file: Cutfile, options: ResolveOptions = {}): Resolv
     }
     visitedSequences.add(sequenceId);
 
-    const items = db
-      .prepare(`SELECT item_kind, item_id FROM sequence_items WHERE sequence_id = ? ORDER BY ord ASC`)
-      .all(sequenceId) as { item_kind: string; item_id: string }[];
+    const items = seqItemsBySeq.get(sequenceId) ?? [];
 
     for (const item of items) {
       if (item.item_kind === "span") {
-        const spanRow = db.prepare(`SELECT * FROM spans WHERE id = ?`).get(item.item_id) as
-          | Record<string, unknown>
-          | undefined;
+        const spanRow = spansById.get(item.item_id);
         if (!spanRow) {
           warnings.push(`Missing span '${item.item_id}' in sequence '${sequenceId}'`);
           continue;
         }
         const spanId = String(spanRow.id);
         const takeId = options.takeOverrides?.[spanId] ?? String(spanRow.active_take_id);
-        const takeRow = db
-          .prepare(`SELECT * FROM takes WHERE span_id = ? AND id = ?`)
-          .get(spanId, takeId) as Record<string, unknown> | undefined;
+        const takeRow = takesByKey.get(`${spanId}\0${takeId}`);
         if (!takeRow) {
           throw new Error(`Active take '${takeId}' not found on span '${spanId}'`);
         }
@@ -167,9 +292,7 @@ export function resolveFilm(file: Cutfile, options: ResolveOptions = {}): Resolv
         const end = cursor.add(duration);
         cursor = end;
 
-        const topNodes = db
-          .prepare(`SELECT * FROM nodes WHERE owner_kind = 'take' AND span_id = ? AND take_id = ? ORDER BY ord ASC`)
-          .all(spanId, takeId) as Record<string, unknown>[];
+        const topNodes = takeNodesByKey.get(`${spanId}\0${takeId}`) ?? [];
         const nodes = topNodes.map(loadNodeTree);
 
         resolvedSpans.push({
@@ -185,18 +308,14 @@ export function resolveFilm(file: Cutfile, options: ResolveOptions = {}): Resolv
         });
         spanMap.set(spanId, { spanId, start, end, nodes });
       } else if (item.item_kind === "branch_point") {
-        const bpRow = db.prepare(`SELECT * FROM branch_points WHERE id = ?`).get(item.item_id) as
-          | Record<string, unknown>
-          | undefined;
+        const bpRow = branchPointsById.get(item.item_id);
         if (!bpRow) {
           warnings.push(`Missing branch_point '${item.item_id}' in sequence '${sequenceId}'`);
           continue;
         }
         const bpId = String(bpRow.id);
         const branchId = options.branchOverrides?.[bpId] ?? String(bpRow.active_branch_id);
-        const allBranches = db
-          .prepare(`SELECT id, sequence_id FROM branches WHERE branch_point_id = ? ORDER BY id ASC`)
-          .all(bpId) as { id: string; sequence_id: string }[];
+        const allBranches = branchesByBp.get(bpId) ?? [];
         const chosen = allBranches.find((b) => b.id === branchId);
         if (!chosen) {
           throw new Error(`Active branch '${branchId}' not found on branch_point '${bpId}'`);
@@ -233,7 +352,7 @@ export function resolveFilm(file: Cutfile, options: ResolveOptions = {}): Resolv
     }
 
     if (eventId) {
-      const ev = file.getEvent(eventId);
+      const ev = getEvent(eventId);
       if (ev) {
         const mediaNode = findMediaNodeForAsset(spanCtx.nodes, ev.asset_id);
         if (mediaNode && mediaNode.in) {
@@ -319,9 +438,7 @@ export function resolveFilm(file: Cutfile, options: ResolveOptions = {}): Resolv
       continue;
     }
 
-    const nodeRow = db
-      .prepare(`SELECT * FROM nodes WHERE owner_kind = 'overlay' AND overlay_id = ? ORDER BY ord ASC LIMIT 1`)
-      .get(overlayId) as Record<string, unknown> | undefined;
+    const nodeRow = overlayNodesById.get(overlayId)?.[0];
     if (!nodeRow) {
       warnings.push(`Overlay '${overlayId}' has no attached node`);
       continue;

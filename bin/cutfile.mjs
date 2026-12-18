@@ -5,7 +5,7 @@
  */
 
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve as pathResolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,6 +31,22 @@ function openBrowser(url) {
   }
 }
 
+function parseKeyValue(raw, flagName) {
+  const idx = raw.indexOf("=");
+  if (idx <= 0 || idx === raw.length - 1) {
+    console.error(`Invalid ${flagName} value '${raw}'. Expected key=value.`);
+    process.exit(1);
+  }
+  return [raw.slice(0, idx), raw.slice(idx + 1)];
+}
+
+function formatByteSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
 function printHelp() {
   console.log(`Cutfile (.cut) — Computational Film Container & Runtime (v0.1.0)
 
@@ -38,18 +54,22 @@ Usage:
   cutfile setup                                 Install global CLI, Python SDK, and AI agent skills (Claude/Codex/Cursor/Gemini)
   cutfile init <out.cut> <video.mp4|mov>        Create a playable .cut starter film from ANY local video
   cutfile play <file.cut> [--port 4173]         Launch live browser video + 60fps HTML graphics player
-  cutfile tree <file.cut> [--take k=v] [--branch k=v]   Print ASCII timeline, takes, branches & overlays
+  cutfile tree <file.cut> [--take k=v] [--branch k=v] [--node k=v]  Print ASCII timeline, takes, branches & overlays
   cutfile info <file.cut> [--json]              Show container stats (assets, blobs, events, locks)
-  cutfile diff <a.cut> [b.cut] [--take/--branch] Semantic diff between two cuts or branches
-  cutfile resolve <file.cut> [--take/--branch]  Emit exact rational ResolvedPlan JSON
-  cutfile audio <file.cut> <out.wav|m4a>        Compile <50ms in-RAM PCM radio edit
-  cutfile render <file.cut> <out.mp4> [--profile proxy|master]  Render MP4 with live HTML/Canvas overlays
+  cutfile diff <a.cut> [b.cut] [--take/--branch/--node]  Semantic diff between two cuts, branches, or choices
+  cutfile resolve <file.cut> [--take/--branch/--node]    Emit exact rational ResolvedPlan JSON
+  cutfile audio <file.cut> <out.wav|m4a> [--normalize] [--take/--branch/--node]  Compile <50ms in-RAM PCM radio edit
+  cutfile render <file.cut> <out.mp4> [--profile proxy|master] [--normalize] [--take/--branch/--node]  Render MP4 with live HTML/Canvas overlays
+  cutfile doctor <file.cut> [--verify-hashes] [--take k=v] [--branch k=v] [--node k=v] [--json]  Audit container health, media, locks & hygiene
+  cutfile gc <file.cut> [--keep-revisions N] [--no-revision-blobs] [--no-vacuum] [--dry-run] [--json]  Prune old revisions & orphaned blobs
+  cutfile export <file.cut> <out-file|-> [--format otio|fcpxml|srt] [--take k=v] [--branch k=v] [--node k=v]  Export OTIO, FCPXML, or SRT
+  cutfile edit <file.cut> <patch.json|-> [--commit "<msg>"] [--author <name>] [--json]  Apply atomic declarative JSON edit patch
   cutfile pack <in.cut> <out.cut>               Embed compact 720p media blobs for offline single-file sharing
   cutfile relink <file.cut> <search-dir> [--dry-run]  Relink moved/offline media by SHA-256 hash or filename
-  cutfile blender list <file.cut> [--json]      List embedded Blender recipes & external render lock status
-  cutfile blender dump <file.cut> <id> [dir]    Extract runnable Blender recipe (recipe.py + context.json + runner)
-  cutfile blender render <file.cut> <node> [--out <path>] [--profile proxy|master]  Run headless Blender -> external render lock
-  cutfile blender attach <file.cut> <node> <media>  Pin an externally rendered Blender clip to a 3d node's recipe hash
+  cutfile blender list <file.cut> [--take/--branch/--node] [--json]  List embedded Blender recipes & external render lock status
+  cutfile blender dump <file.cut> <id> [dir] [--build-blend --trust] Extract runnable Blender recipe (recipe.py + context.json + runner)
+  cutfile blender render <file.cut> <node> [--out <path>] [--profile proxy|master] [--node k=v] [--trust]  Run headless Blender -> external render lock
+  cutfile blender attach <file.cut> <node> <media> [--node k=v]  Pin an externally rendered Blender clip to a 3d node's recipe hash
   cutfile commit <file.cut> -m "<msg>" [--author <name>]  Snapshot current cut state as a revision
   cutfile log <file.cut> [--limit N] [--json]   Show compact revision history
   cutfile checkout <file.cut> <rev-id>          Restore cut state to a specific revision
@@ -446,6 +466,354 @@ if (cmd === "setup") {
   runNode("ts/cli.ts", [cmd, ...rest]);
 } else if (["tree", "info", "diff", "dump", "load"].includes(cmd)) {
   runNode("ts/inspect.ts", [cmd, ...rest]);
+} else if (cmd === "doctor") {
+  let verifyHashes = false;
+  let asJson = false;
+  const takeOverrides = {};
+  const branchOverrides = {};
+  const nodeOverrides = {};
+  const pos = [];
+
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === "--verify-hashes") {
+      verifyHashes = true;
+    } else if (a === "--json") {
+      asJson = true;
+    } else if (a === "--take") {
+      if (!rest[i + 1]) {
+        console.error("Missing value for --take (expected key=value)");
+        process.exit(1);
+      }
+      const [k, v] = parseKeyValue(rest[++i], "--take");
+      takeOverrides[k] = v;
+    } else if (a.startsWith("--take=")) {
+      const [k, v] = parseKeyValue(a.slice("--take=".length), "--take");
+      takeOverrides[k] = v;
+    } else if (a === "--branch") {
+      if (!rest[i + 1]) {
+        console.error("Missing value for --branch (expected key=value)");
+        process.exit(1);
+      }
+      const [k, v] = parseKeyValue(rest[++i], "--branch");
+      branchOverrides[k] = v;
+    } else if (a.startsWith("--branch=")) {
+      const [k, v] = parseKeyValue(a.slice("--branch=".length), "--branch");
+      branchOverrides[k] = v;
+    } else if (a === "--node") {
+      if (!rest[i + 1]) {
+        console.error("Missing value for --node (expected key=value)");
+        process.exit(1);
+      }
+      const [k, v] = parseKeyValue(rest[++i], "--node");
+      nodeOverrides[k] = v;
+    } else if (a.startsWith("--node=")) {
+      const [k, v] = parseKeyValue(a.slice("--node=".length), "--node");
+      nodeOverrides[k] = v;
+    } else if (a.startsWith("-")) {
+      console.error(`Unknown flag '${a}'. Usage: cutfile doctor <file.cut> [--verify-hashes] [--take k=v] [--branch k=v] [--node k=v] [--json]`);
+      process.exit(1);
+    } else {
+      pos.push(a);
+    }
+  }
+
+  const [cutPathRaw] = pos;
+  if (!cutPathRaw) {
+    console.error("Usage: cutfile doctor <file.cut> [--verify-hashes] [--take k=v] [--branch k=v] [--node k=v] [--json]");
+    process.exit(1);
+  }
+  const cutPath = pathResolve(process.cwd(), cutPathRaw);
+  if (!existsSync(cutPath)) {
+    console.error(`Cutfile not found: ${cutPath}`);
+    process.exit(1);
+  }
+
+  const { Cutfile } = await import(join(ROOT, "ts", "store.ts"));
+  const { diagnoseCutfile, formatDoctorReport } = await import(join(ROOT, "ts", "doctor.ts"));
+  const cf = Cutfile.open(cutPath, { readOnly: true });
+  let report;
+  try {
+    report = diagnoseCutfile(cf, {
+      verifyHashes,
+      resolveOptions: { takeOverrides, branchOverrides, nodeOverrides },
+    });
+  } finally {
+    cf.close();
+  }
+  if (asJson) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(formatDoctorReport(report));
+  }
+  process.exit(report.ok ? 0 : 1);
+} else if (cmd === "gc") {
+  let keepRevisions = undefined;
+  let includeRevisionBlobs = true;
+  let vacuum = true;
+  let dryRun = false;
+  let asJson = false;
+  const pos = [];
+
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === "--keep-revisions") {
+      const raw = rest[++i];
+      const n = Number.parseInt(raw, 10);
+      if (raw === undefined || !Number.isInteger(n) || n < 0 || String(n) !== raw.trim()) {
+        console.error(`Invalid --keep-revisions value: '${raw ?? ""}' (expected non-negative integer)`);
+        process.exit(1);
+      }
+      keepRevisions = n;
+    } else if (a.startsWith("--keep-revisions=")) {
+      const raw = a.slice("--keep-revisions=".length);
+      const n = Number.parseInt(raw, 10);
+      if (!Number.isInteger(n) || n < 0 || String(n) !== raw.trim()) {
+        console.error(`Invalid --keep-revisions value: '${raw}' (expected non-negative integer)`);
+        process.exit(1);
+      }
+      keepRevisions = n;
+    } else if (a === "--no-revision-blobs") {
+      includeRevisionBlobs = false;
+    } else if (a === "--no-vacuum") {
+      vacuum = false;
+    } else if (a === "--dry-run") {
+      dryRun = true;
+    } else if (a === "--json") {
+      asJson = true;
+    } else if (a.startsWith("-")) {
+      console.error(`Unknown flag '${a}'. Usage: cutfile gc <file.cut> [--keep-revisions N] [--no-revision-blobs] [--no-vacuum] [--dry-run] [--json]`);
+      process.exit(1);
+    } else {
+      pos.push(a);
+    }
+  }
+
+  const [cutPathRaw] = pos;
+  if (!cutPathRaw) {
+    console.error("Usage: cutfile gc <file.cut> [--keep-revisions N] [--no-revision-blobs] [--no-vacuum] [--dry-run] [--json]");
+    process.exit(1);
+  }
+  const cutPath = pathResolve(process.cwd(), cutPathRaw);
+  if (!existsSync(cutPath)) {
+    console.error(`Cutfile not found: ${cutPath}`);
+    process.exit(1);
+  }
+
+  const { Cutfile } = await import(join(ROOT, "ts", "store.ts"));
+  const { gcCutfile } = await import(join(ROOT, "ts", "doctor.ts"));
+  const cf = Cutfile.open(cutPath, dryRun ? { readOnly: true } : {});
+  try {
+    const report = gcCutfile(cf, {
+      ...(keepRevisions !== undefined ? { keepRevisions } : {}),
+      includeRevisionBlobs,
+      vacuum,
+      dryRun,
+    });
+    if (asJson) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      const savedBytes = Math.max(0, report.fileBytesBefore - report.fileBytesAfter);
+      console.log(
+        `[Cutfile GC${dryRun ? " DRY-RUN" : ""}] blobs=${report.removedBlobs} (${formatByteSize(report.reclaimedBlobBytes)}) | revisions=${report.removedRevisions} | size=${formatByteSize(report.fileBytesBefore)} -> ${formatByteSize(report.fileBytesAfter)} (saved ${formatByteSize(savedBytes)})`
+      );
+    }
+  } finally {
+    cf.close();
+  }
+} else if (cmd === "export") {
+  let format = undefined;
+  const takeOverrides = {};
+  const branchOverrides = {};
+  const nodeOverrides = {};
+  const pos = [];
+
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === "--format") {
+      if (!rest[i + 1]) {
+        console.error("Missing value for --format (expected otio|fcpxml|srt)");
+        process.exit(1);
+      }
+      format = rest[++i].toLowerCase();
+    } else if (a.startsWith("--format=")) {
+      format = a.slice("--format=".length).toLowerCase();
+    } else if (a === "--take") {
+      if (!rest[i + 1]) {
+        console.error("Missing value for --take (expected key=value)");
+        process.exit(1);
+      }
+      const [k, v] = parseKeyValue(rest[++i], "--take");
+      takeOverrides[k] = v;
+    } else if (a.startsWith("--take=")) {
+      const [k, v] = parseKeyValue(a.slice("--take=".length), "--take");
+      takeOverrides[k] = v;
+    } else if (a === "--branch") {
+      if (!rest[i + 1]) {
+        console.error("Missing value for --branch (expected key=value)");
+        process.exit(1);
+      }
+      const [k, v] = parseKeyValue(rest[++i], "--branch");
+      branchOverrides[k] = v;
+    } else if (a.startsWith("--branch=")) {
+      const [k, v] = parseKeyValue(a.slice("--branch=".length), "--branch");
+      branchOverrides[k] = v;
+    } else if (a === "--node") {
+      if (!rest[i + 1]) {
+        console.error("Missing value for --node (expected key=value)");
+        process.exit(1);
+      }
+      const [k, v] = parseKeyValue(rest[++i], "--node");
+      nodeOverrides[k] = v;
+    } else if (a.startsWith("--node=")) {
+      const [k, v] = parseKeyValue(a.slice("--node=".length), "--node");
+      nodeOverrides[k] = v;
+    } else if (a === "-") {
+      pos.push(a);
+    } else if (a.startsWith("-")) {
+      console.error(`Unknown flag '${a}'. Usage: cutfile export <file.cut> <out-file|-> [--format otio|fcpxml|srt] [--take k=v] [--branch k=v] [--node k=v]`);
+      process.exit(1);
+    } else {
+      pos.push(a);
+    }
+  }
+
+  const [cutPathRaw, outFileRaw] = pos;
+  if (!cutPathRaw || !outFileRaw) {
+    console.error("Usage: cutfile export <file.cut> <out-file|-> [--format otio|fcpxml|srt] [--take k=v] [--branch k=v] [--node k=v]");
+    process.exit(1);
+  }
+  const cutPath = pathResolve(process.cwd(), cutPathRaw);
+  if (!existsSync(cutPath)) {
+    console.error(`Cutfile not found: ${cutPath}`);
+    process.exit(1);
+  }
+
+  if (!format && outFileRaw !== "-") {
+    const ext = extname(outFileRaw).toLowerCase();
+    if (ext === ".otio") format = "otio";
+    else if (ext === ".fcpxml" || ext === ".xml") format = "fcpxml";
+    else if (ext === ".srt") format = "srt";
+  }
+
+  if (!format || !["otio", "fcpxml", "srt"].includes(format)) {
+    console.error(
+      `Cannot determine export format${format ? ` ('${format}')` : ""}. Pass --format otio|fcpxml|srt or use a .otio, .fcpxml, .xml, or .srt output filename.`
+    );
+    process.exit(1);
+  }
+
+  const { Cutfile } = await import(join(ROOT, "ts", "store.ts"));
+  const { resolveFilm } = await import(join(ROOT, "ts", "resolve.ts"));
+  const { exportFilm } = await import(join(ROOT, "ts", "export.ts"));
+  const cf = Cutfile.open(cutPath, { readOnly: true });
+  try {
+    const plan = resolveFilm(cf, { takeOverrides, branchOverrides, nodeOverrides });
+    const output = exportFilm(cf, plan, format);
+    if (outFileRaw === "-") {
+      process.stdout.write(output.endsWith("\n") || output.length === 0 ? output : `${output}\n`);
+    } else {
+      const outPath = pathResolve(process.cwd(), outFileRaw);
+      mkdirSync(dirname(outPath), { recursive: true });
+      writeFileSync(outPath, output, "utf8");
+      console.log(
+        `[Cutfile Export] ${format.toUpperCase()} -> ${outPath} (${plan.spans.length} spans, ${plan.overlays.length} overlays, ${formatByteSize(Buffer.byteLength(output, "utf8"))})`
+      );
+    }
+  } finally {
+    cf.close();
+  }
+} else if (cmd === "edit") {
+  let commitMsg = undefined;
+  let author = undefined;
+  let asJson = false;
+  const pos = [];
+
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === "--commit" || a === "-m") {
+      if (!rest[i + 1]) {
+        console.error(`Missing value for ${a} (expected commit message)`);
+        process.exit(1);
+      }
+      commitMsg = rest[++i];
+    } else if (a.startsWith("--commit=")) {
+      commitMsg = a.slice("--commit=".length);
+    } else if (a === "--author") {
+      if (!rest[i + 1]) {
+        console.error("Missing value for --author");
+        process.exit(1);
+      }
+      author = rest[++i];
+    } else if (a.startsWith("--author=")) {
+      author = a.slice("--author=".length);
+    } else if (a === "--json") {
+      asJson = true;
+    } else if (a === "-") {
+      pos.push(a);
+    } else if (a.startsWith("-")) {
+      console.error(`Unknown flag '${a}'. Usage: cutfile edit <file.cut> <patch.json|-> [--commit "<msg>"] [--author <name>] [--json]`);
+      process.exit(1);
+    } else {
+      pos.push(a);
+    }
+  }
+
+  const [cutPathRaw, patchPathRaw] = pos;
+  if (!cutPathRaw || !patchPathRaw) {
+    console.error('Usage: cutfile edit <file.cut> <patch.json|-> [--commit "<msg>"] [--author <name>] [--json]');
+    process.exit(1);
+  }
+  const cutPath = pathResolve(process.cwd(), cutPathRaw);
+  if (!existsSync(cutPath)) {
+    console.error(`Cutfile not found: ${cutPath}`);
+    process.exit(1);
+  }
+
+  let rawJson;
+  if (patchPathRaw === "-") {
+    rawJson = readFileSync(0, "utf8");
+  } else {
+    const patchPath = pathResolve(process.cwd(), patchPathRaw);
+    if (!existsSync(patchPath)) {
+      console.error(`Patch file not found: ${patchPath}`);
+      process.exit(1);
+    }
+    rawJson = readFileSync(patchPath, "utf8");
+  }
+
+  let patch;
+  try {
+    patch = JSON.parse(rawJson);
+  } catch (err) {
+    console.error(`Invalid JSON patch: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+
+  const { Cutfile } = await import(join(ROOT, "ts", "store.ts"));
+  const { applyEditPatch } = await import(join(ROOT, "ts", "author.ts"));
+  const cf = Cutfile.open(cutPath);
+  try {
+    const result = applyEditPatch(cf, patch);
+    if (commitMsg && commitMsg.trim().length > 0 && result.revisions.length === 0) {
+      const rev = cf.commitRevision(commitMsg, author ?? "agent");
+      result.revision = rev;
+      result.revisions.push(rev);
+    }
+    if (asJson) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      const revTag = result.revision
+        ? ` | committed ${result.revision.id} (${result.revision.message})`
+        : "";
+      console.log(`[Cutfile Edit] ${cutPath} | applied ${result.applied} op(s)${revTag}`);
+    }
+  } catch (err) {
+    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  } finally {
+    cf.close();
+  }
 } else if (cmd === "pack") {
   const [inFile, outFile] = rest;
   if (!inFile || !outFile) {
@@ -485,27 +853,59 @@ if (cmd === "setup") {
   const parseOverridesAndPos = (args) => {
     const takeOverrides = {};
     const branchOverrides = {};
+    const nodeOverrides = {};
     let profile = "master";
     let outPath = undefined;
     let asJson = false;
     let buildBlend = false;
+    let hasTrust = false;
     const pos = [];
     for (let i = 0; i < args.length; i++) {
       const a = args[i];
-      if (a === "--take" && args[i + 1]) {
-        const [k, v] = args[++i].split("=");
-        if (k && v) takeOverrides[k] = v;
-      } else if (a === "--branch" && args[i + 1]) {
-        const [k, v] = args[++i].split("=");
-        if (k && v) branchOverrides[k] = v;
+      if (a === "--take") {
+        if (!args[i + 1]) {
+          console.error("Missing value for --take (expected key=value)");
+          process.exit(1);
+        }
+        const [k, v] = parseKeyValue(args[++i], "--take");
+        takeOverrides[k] = v;
+      } else if (a.startsWith("--take=")) {
+        const [k, v] = parseKeyValue(a.slice("--take=".length), "--take");
+        takeOverrides[k] = v;
+      } else if (a === "--branch") {
+        if (!args[i + 1]) {
+          console.error("Missing value for --branch (expected key=value)");
+          process.exit(1);
+        }
+        const [k, v] = parseKeyValue(args[++i], "--branch");
+        branchOverrides[k] = v;
+      } else if (a.startsWith("--branch=")) {
+        const [k, v] = parseKeyValue(a.slice("--branch=".length), "--branch");
+        branchOverrides[k] = v;
+      } else if (a === "--node") {
+        if (!args[i + 1]) {
+          console.error("Missing value for --node (expected key=value)");
+          process.exit(1);
+        }
+        const [k, v] = parseKeyValue(args[++i], "--node");
+        nodeOverrides[k] = v;
+      } else if (a.startsWith("--node=")) {
+        const [k, v] = parseKeyValue(a.slice("--node=".length), "--node");
+        nodeOverrides[k] = v;
       } else if (a === "--profile" && args[i + 1]) {
         profile = args[++i] === "proxy" ? "proxy" : "master";
+      } else if (a.startsWith("--profile=")) {
+        profile = a.slice("--profile=".length) === "proxy" ? "proxy" : "master";
       } else if ((a === "--out" || a === "-o") && args[i + 1]) {
         outPath = args[++i];
+      } else if (a.startsWith("--out=")) {
+        outPath = a.slice("--out=".length);
       } else if (a === "--json") {
         asJson = true;
       } else if (a === "--build-blend") {
         buildBlend = true;
+      } else if (a === "--trust") {
+        hasTrust = true;
       } else if (a.startsWith("-")) {
         console.error(`Unknown flag '${a}' for 'cutfile blender ${sub ?? ""}'`);
         process.exit(1);
@@ -513,7 +913,15 @@ if (cmd === "setup") {
         pos.push(a);
       }
     }
-    return { pos, resolveOptions: { takeOverrides, branchOverrides }, profile, outPath, asJson, buildBlend };
+    return {
+      pos,
+      resolveOptions: { takeOverrides, branchOverrides, nodeOverrides },
+      profile,
+      outPath,
+      asJson,
+      buildBlend,
+      hasTrust,
+    };
   };
 
   const { Cutfile } = await import(join(ROOT, "ts", "store.ts"));
@@ -529,7 +937,7 @@ if (cmd === "setup") {
     const { pos, resolveOptions, asJson } = parseOverridesAndPos(bArgs);
     const [cutPathRaw] = pos;
     if (!cutPathRaw) {
-      console.error("Usage: cutfile blender list <file.cut> [--take k=v] [--branch k=v] [--json]");
+      console.error("Usage: cutfile blender list <file.cut> [--take k=v] [--branch k=v] [--node k=v] [--json]");
       process.exit(1);
     }
     const cutPath = pathResolve(process.cwd(), cutPathRaw);
@@ -549,14 +957,17 @@ if (cmd === "setup") {
           );
         }
       }
+    } catch (err) {
+      console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
     } finally {
       cf.close();
     }
   } else if (sub === "dump") {
-    const { pos, resolveOptions, profile, buildBlend } = parseOverridesAndPos(bArgs);
+    const { pos, resolveOptions, profile, buildBlend, hasTrust } = parseOverridesAndPos(bArgs);
     const [cutPathRaw, targetId, outDirRaw] = pos;
     if (!cutPathRaw || !targetId) {
-      console.error("Usage: cutfile blender dump <file.cut> <node-or-asset-id> [out-dir] [--profile proxy|master] [--build-blend]");
+      console.error("Usage: cutfile blender dump <file.cut> <node-or-asset-id> [out-dir] [--profile proxy|master] [--node k=v] [--build-blend [--trust]]");
       process.exit(1);
     }
     const cutPath = pathResolve(process.cwd(), cutPathRaw);
@@ -564,21 +975,28 @@ if (cmd === "setup") {
     const cf = Cutfile.open(cutPath, { readOnly: true });
     try {
       const plan = resolveFilm(cf, resolveOptions);
-      const res = exportBlenderProject(cf, plan, targetId, outDir, { profile, buildBlend });
+      const res = exportBlenderProject(cf, plan, targetId, outDir, {
+        profile,
+        buildBlend,
+        ...(buildBlend ? { requireTrust: true, trust: hasTrust ? true : undefined } : {}),
+      });
       console.log(`[Cutfile Blender Dump] ${res.outDir}`);
       console.log(`  recipe:  ${res.recipePath}`);
       console.log(`  context: ${res.contextPath}`);
       console.log(`  runner:  ${res.runnerPath}`);
       if (res.blendPath) console.log(`  blend:   ${res.blendPath}`);
       console.log(`  run:     ${res.command}`);
+    } catch (err) {
+      console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
     } finally {
       cf.close();
     }
   } else if (sub === "render") {
-    const { pos, resolveOptions, profile, outPath } = parseOverridesAndPos(bArgs);
+    const { pos, resolveOptions, profile, outPath, hasTrust } = parseOverridesAndPos(bArgs);
     const [cutPathRaw, nodeId] = pos;
     if (!cutPathRaw || !nodeId) {
-      console.error("Usage: cutfile blender render <file.cut> <node-id> [--out <path>] [--profile proxy|master]");
+      console.error("Usage: cutfile blender render <file.cut> <node-id> [--out <path>] [--profile proxy|master] [--node k=v] [--trust]");
       process.exit(1);
     }
     const cutPath = pathResolve(process.cwd(), cutPathRaw);
@@ -588,10 +1006,15 @@ if (cmd === "setup") {
       const res = renderBlenderNode(cf, plan, nodeId, {
         outputPath: outPath ? pathResolve(process.cwd(), outPath) : undefined,
         profile,
+        requireTrust: true,
+        trust: hasTrust ? true : undefined,
       });
       console.log(
         `[Cutfile Blender Render] ${res.nodeId} -> ${res.cachedUri} (${res.width}x${res.height}, ${res.frameCount}f, ${res.transparent ? "RGBA" : "RGB"}, ${(res.renderMs / 1000).toFixed(2)}s)`
       );
+    } catch (err) {
+      console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
     } finally {
       cf.close();
     }
@@ -599,7 +1022,7 @@ if (cmd === "setup") {
     const { pos, resolveOptions } = parseOverridesAndPos(bArgs);
     const [cutPathRaw, nodeId, mediaPathRaw] = pos;
     if (!cutPathRaw || !nodeId || !mediaPathRaw) {
-      console.error("Usage: cutfile blender attach <file.cut> <node-id> <rendered.mov|mp4>");
+      console.error("Usage: cutfile blender attach <file.cut> <node-id> <rendered.mov|mp4> [--node k=v]");
       process.exit(1);
     }
     const cutPath = pathResolve(process.cwd(), cutPathRaw);
@@ -611,6 +1034,9 @@ if (cmd === "setup") {
       console.log(
         `[Cutfile Blender Attach] ${lock.node_id} -> ${lock.cached_uri} (input=${lock.input_hash.slice(0, 8)}, sha256=${lock.sha256.slice(0, 8)}, external)`
       );
+    } catch (err) {
+      console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
     } finally {
       cf.close();
     }
