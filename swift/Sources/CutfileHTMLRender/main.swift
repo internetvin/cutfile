@@ -1,3 +1,4 @@
+#if os(macOS)
 import AppKit
 import Foundation
 import WebKit
@@ -207,3 +208,14 @@ struct CutfileHTMLRenderMain {
         }
     }
 }
+#else
+import Foundation
+
+@main
+struct CutfileHTMLRenderMain {
+    static func main() {
+        fputs("cutfile-html-render is only supported on macOS.\n", stderr)
+        exit(1)
+    }
+}
+#endif

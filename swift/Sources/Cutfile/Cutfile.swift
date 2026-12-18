@@ -4,6 +4,8 @@ import SQLite3
 public let cutfileApplicationID: Int32 = 0x43555431 // "CUT1"
 public let cutfileUserVersion: Int32 = 1
 
+internal let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
 public enum CutfileError: Error, LocalizedError {
     case openFailed(String)
     case invalidHeader(String)
@@ -20,7 +22,7 @@ public enum CutfileError: Error, LocalizedError {
     }
 }
 
-public struct FilmConfig: Sendable {
+public struct FilmConfig: Sendable, Equatable {
     public let id: String
     public let schemaVersion: String
     public let rootSequenceID: String
@@ -32,24 +34,341 @@ public struct FilmConfig: Sendable {
     public let channels: Int
     public let targetLufs: Double
     public let metaJSON: String
+
+    public init(
+        id: String,
+        schemaVersion: String = "cutfile/v1",
+        rootSequenceID: String = "root",
+        width: Int = 1920,
+        height: Int = 1080,
+        fps: RationalTime = RationalTime(24000, 1001),
+        colorSpace: String = "rec709",
+        sampleRate: Int = 48000,
+        channels: Int = 2,
+        targetLufs: Double = -14.0,
+        metaJSON: String = "{}"
+    ) {
+        self.id = id
+        self.schemaVersion = schemaVersion
+        self.rootSequenceID = rootSequenceID
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.colorSpace = colorSpace
+        self.sampleRate = sampleRate
+        self.channels = channels
+        self.targetLufs = targetLufs
+        self.metaJSON = metaJSON
+    }
 }
 
-public struct EventRecord: Sendable {
+public struct BlobRecord: Sendable, Equatable {
+    public let sha256: String
+    public let mime: String
+    public let byteLength: Int
+    public let data: Data
+    public let createdAt: String
+
+    public init(
+        sha256: String,
+        mime: String,
+        byteLength: Int,
+        data: Data,
+        createdAt: String
+    ) {
+        self.sha256 = sha256
+        self.mime = mime
+        self.byteLength = byteLength
+        self.data = data
+        self.createdAt = createdAt
+    }
+}
+
+public struct AssetRecord: Sendable, Equatable {
+    public let id: String
+    public let kind: String
+    public let uri: String?
+    public let proxyURI: String?
+    public let blobSHA256: String?
+    public let sha256: String?
+    public let engine: String?
+    public let width: Int?
+    public let height: Int?
+    public let fps: RationalTime?
+    public let sampleRate: Int?
+    public let channels: Int?
+    public let colorSpace: String?
+    public let duration: RationalTime?
+    public let startTC: String?
+    public let metaJSON: String
+
+    public init(
+        id: String,
+        kind: String,
+        uri: String? = nil,
+        proxyURI: String? = nil,
+        blobSHA256: String? = nil,
+        sha256: String? = nil,
+        engine: String? = nil,
+        width: Int? = nil,
+        height: Int? = nil,
+        fps: RationalTime? = nil,
+        sampleRate: Int? = nil,
+        channels: Int? = nil,
+        colorSpace: String? = nil,
+        duration: RationalTime? = nil,
+        startTC: String? = nil,
+        metaJSON: String = "{}"
+    ) {
+        self.id = id
+        self.kind = kind
+        self.uri = uri
+        self.proxyURI = proxyURI
+        self.blobSHA256 = blobSHA256
+        self.sha256 = sha256
+        self.engine = engine
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.sampleRate = sampleRate
+        self.channels = channels
+        self.colorSpace = colorSpace
+        self.duration = duration
+        self.startTC = startTC
+        self.metaJSON = metaJSON
+    }
+}
+
+public struct EventRecord: Sendable, Equatable {
     public let id: String
     public let assetID: String
     public let kind: String
     public let label: String
     public let inTime: RationalTime
     public let outTime: RationalTime
+    public let metaJSON: String
+
+    public init(
+        id: String,
+        assetID: String,
+        kind: String,
+        label: String,
+        inTime: RationalTime,
+        outTime: RationalTime,
+        metaJSON: String = "{}"
+    ) {
+        self.id = id
+        self.assetID = assetID
+        self.kind = kind
+        self.label = label
+        self.inTime = inTime
+        self.outTime = outTime
+        self.metaJSON = metaJSON
+    }
 }
 
-public struct LockRecord: Codable, Sendable {
+public struct SpanRecord: Sendable, Equatable {
+    public let id: String
+    public let activeTakeID: String
+    public let metaJSON: String
+
+    public init(id: String, activeTakeID: String, metaJSON: String = "{}") {
+        self.id = id
+        self.activeTakeID = activeTakeID
+        self.metaJSON = metaJSON
+    }
+}
+
+public struct TakeRecord: Sendable, Equatable {
+    public let id: String
+    public let spanID: String
+    public let duration: RationalTime
+    public let metaJSON: String
+
+    public init(id: String, spanID: String, duration: RationalTime, metaJSON: String = "{}") {
+        self.id = id
+        self.spanID = spanID
+        self.duration = duration
+        self.metaJSON = metaJSON
+    }
+}
+
+public struct BranchPointRecord: Sendable, Equatable {
+    public let id: String
+    public let activeBranchID: String
+    public let metaJSON: String
+
+    public init(id: String, activeBranchID: String, metaJSON: String = "{}") {
+        self.id = id
+        self.activeBranchID = activeBranchID
+        self.metaJSON = metaJSON
+    }
+}
+
+public struct BranchRecord: Sendable, Equatable {
+    public let id: String
+    public let branchPointID: String
+    public let sequenceID: String
+    public let metaJSON: String
+
+    public init(id: String, branchPointID: String, sequenceID: String, metaJSON: String = "{}") {
+        self.id = id
+        self.branchPointID = branchPointID
+        self.sequenceID = sequenceID
+        self.metaJSON = metaJSON
+    }
+}
+
+public struct SequenceItemRecord: Sendable, Equatable {
+    public let sequenceID: String
+    public let ord: Int
+    public let itemKind: String
+    public let itemID: String
+
+    public init(sequenceID: String, ord: Int, itemKind: String, itemID: String) {
+        self.sequenceID = sequenceID
+        self.ord = ord
+        self.itemKind = itemKind
+        self.itemID = itemID
+    }
+}
+
+public struct NodeInputSpec: Sendable, Equatable {
+    public let id: String
+    public let kind: String
+    public let layer: Int
+    public let assetID: String?
+    public let inTime: RationalTime?
+    public let outTime: RationalTime?
+    public let rate: RationalTime
+    public let opName: String?
+    public let paramsJSON: String
+    public let inputs: [NodeInputSpec]
+    public let metaJSON: String
+
+    public init(
+        id: String,
+        kind: String,
+        layer: Int = 0,
+        assetID: String? = nil,
+        inTime: RationalTime? = nil,
+        outTime: RationalTime? = nil,
+        rate: RationalTime = .one,
+        opName: String? = nil,
+        paramsJSON: String = "{}",
+        inputs: [NodeInputSpec] = [],
+        metaJSON: String = "{}"
+    ) {
+        self.id = id
+        self.kind = kind
+        self.layer = layer
+        self.assetID = assetID
+        self.inTime = inTime
+        self.outTime = outTime
+        self.rate = rate
+        self.opName = opName
+        self.paramsJSON = paramsJSON
+        self.inputs = inputs
+        self.metaJSON = metaJSON
+    }
+}
+
+public struct OverlayInputSpec: Sendable, Equatable {
+    public let id: String
+    public let layer: Int
+    public let startRefSpanID: String
+    public let startEventID: String?
+    public let startEdge: String
+    public let startOffset: RationalTime
+    public let startFallbackOffset: RationalTime?
+    public let duration: RationalTime?
+    public let endRefSpanID: String?
+    public let endEventID: String?
+    public let endEdge: String?
+    public let endOffset: RationalTime
+    public let node: NodeInputSpec
+    public let metaJSON: String
+
+    public init(
+        id: String,
+        layer: Int = 10,
+        startRefSpanID: String,
+        startEventID: String? = nil,
+        startEdge: String = "start",
+        startOffset: RationalTime = .zero,
+        startFallbackOffset: RationalTime? = nil,
+        duration: RationalTime? = nil,
+        endRefSpanID: String? = nil,
+        endEventID: String? = nil,
+        endEdge: String? = nil,
+        endOffset: RationalTime = .zero,
+        node: NodeInputSpec,
+        metaJSON: String = "{}"
+    ) {
+        self.id = id
+        self.layer = layer
+        self.startRefSpanID = startRefSpanID
+        self.startEventID = startEventID
+        self.startEdge = startEdge
+        self.startOffset = startOffset
+        self.startFallbackOffset = startFallbackOffset
+        self.duration = duration
+        self.endRefSpanID = endRefSpanID
+        self.endEventID = endEventID
+        self.endEdge = endEdge
+        self.endOffset = endOffset
+        self.node = node
+        self.metaJSON = metaJSON
+    }
+}
+
+public struct LockRecord: Codable, Sendable, Equatable {
     public let node_id: String
     public let input_hash: String
     public let blob_sha256: String?
     public let cached_uri: String?
     public let sha256: String
     public let locked_at: String
+    public let metaJSON: String
+
+    private enum CodingKeys: String, CodingKey {
+        case node_id
+        case input_hash
+        case blob_sha256
+        case cached_uri
+        case sha256
+        case locked_at
+        case metaJSON = "meta"
+    }
+
+    public init(
+        node_id: String,
+        input_hash: String,
+        blob_sha256: String? = nil,
+        cached_uri: String? = nil,
+        sha256: String,
+        locked_at: String = "",
+        metaJSON: String = "{}"
+    ) {
+        self.node_id = node_id
+        self.input_hash = input_hash
+        self.blob_sha256 = blob_sha256
+        self.cached_uri = cached_uri
+        self.sha256 = sha256
+        self.locked_at = locked_at
+        self.metaJSON = metaJSON
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.node_id = try c.decode(String.self, forKey: .node_id)
+        self.input_hash = try c.decode(String.self, forKey: .input_hash)
+        self.blob_sha256 = try c.decodeIfPresent(String.self, forKey: .blob_sha256)
+        self.cached_uri = try c.decodeIfPresent(String.self, forKey: .cached_uri)
+        self.sha256 = try c.decode(String.self, forKey: .sha256)
+        self.locked_at = try c.decode(String.self, forKey: .locked_at)
+        self.metaJSON = try c.decodeIfPresent(String.self, forKey: .metaJSON) ?? "{}"
+    }
 }
 
 public struct RevisionSummary: Codable, Sendable, Equatable {
@@ -77,7 +396,7 @@ public struct RevisionSummary: Codable, Sendable, Equatable {
     }
 }
 
-public struct ResolvedNode: Codable, Sendable {
+public struct ResolvedNode: Codable, Sendable, Equatable {
     public let id: String
     public let kind: String
     public let layer: Int
@@ -86,11 +405,61 @@ public struct ResolvedNode: Codable, Sendable {
     public let out: RationalTime?
     public let rate: RationalTime
     public let op_name: String?
+    public let params: String
     public let inputs: [ResolvedNode]
     public let lock: LockRecord?
+    public let meta: String
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, layer, asset_id, `in`, out, rate, op_name, params, inputs, lock, meta
+    }
+
+    public init(
+        id: String,
+        kind: String,
+        layer: Int,
+        asset_id: String?,
+        `in`: RationalTime?,
+        out: RationalTime?,
+        rate: RationalTime,
+        op_name: String?,
+        params: String = "{}",
+        inputs: [ResolvedNode],
+        lock: LockRecord?,
+        meta: String = "{}"
+    ) {
+        self.id = id
+        self.kind = kind
+        self.layer = layer
+        self.asset_id = asset_id
+        self.`in` = `in`
+        self.out = out
+        self.rate = rate
+        self.op_name = op_name
+        self.params = params
+        self.inputs = inputs
+        self.lock = lock
+        self.meta = meta
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.kind = try c.decode(String.self, forKey: .kind)
+        self.layer = try c.decode(Int.self, forKey: .layer)
+        self.asset_id = try c.decodeIfPresent(String.self, forKey: .asset_id)
+        self.`in` = try c.decodeIfPresent(RationalTime.self, forKey: .`in`)
+        self.out = try c.decodeIfPresent(RationalTime.self, forKey: .out)
+        self.rate = try c.decode(RationalTime.self, forKey: .rate)
+        self.op_name = try c.decodeIfPresent(String.self, forKey: .op_name)
+        self.params = try c.decodeIfPresent(String.self, forKey: .params) ?? "{}"
+        self.inputs = try c.decode([ResolvedNode].self, forKey: .inputs)
+        self.lock = try c.decodeIfPresent(LockRecord.self, forKey: .lock)
+        self.meta = try c.decodeIfPresent(String.self, forKey: .meta) ?? "{}"
+    }
 }
 
-public struct ResolvedSpan: Codable, Sendable {
+public struct ResolvedSpan: Codable, Sendable, Equatable {
     public let span_id: String
     public let take_id: String
     public let sequence_id: String
@@ -98,9 +467,46 @@ public struct ResolvedSpan: Codable, Sendable {
     public let end: RationalTime
     public let duration: RationalTime
     public let nodes: [ResolvedNode]
+    public let meta: String
+
+    private enum CodingKeys: String, CodingKey {
+        case span_id, take_id, sequence_id, start, end, duration, nodes, meta
+    }
+
+    public init(
+        span_id: String,
+        take_id: String,
+        sequence_id: String,
+        start: RationalTime,
+        end: RationalTime,
+        duration: RationalTime,
+        nodes: [ResolvedNode],
+        meta: String = "{}"
+    ) {
+        self.span_id = span_id
+        self.take_id = take_id
+        self.sequence_id = sequence_id
+        self.start = start
+        self.end = end
+        self.duration = duration
+        self.nodes = nodes
+        self.meta = meta
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.span_id = try c.decode(String.self, forKey: .span_id)
+        self.take_id = try c.decode(String.self, forKey: .take_id)
+        self.sequence_id = try c.decode(String.self, forKey: .sequence_id)
+        self.start = try c.decode(RationalTime.self, forKey: .start)
+        self.end = try c.decode(RationalTime.self, forKey: .end)
+        self.duration = try c.decode(RationalTime.self, forKey: .duration)
+        self.nodes = try c.decode([ResolvedNode].self, forKey: .nodes)
+        self.meta = try c.decodeIfPresent(String.self, forKey: .meta) ?? "{}"
+    }
 }
 
-public struct ResolvedOverlay: Codable, Sendable {
+public struct ResolvedOverlay: Codable, Sendable, Equatable {
     public let overlay_id: String
     public let layer: Int
     public let start: RationalTime
@@ -108,29 +514,96 @@ public struct ResolvedOverlay: Codable, Sendable {
     public let duration: RationalTime
     public let anchor_source: String
     public let node: ResolvedNode
+    public let meta: String
+
+    private enum CodingKeys: String, CodingKey {
+        case overlay_id, layer, start, end, duration, anchor_source, node, meta
+    }
+
+    public init(
+        overlay_id: String,
+        layer: Int,
+        start: RationalTime,
+        end: RationalTime,
+        duration: RationalTime,
+        anchor_source: String,
+        node: ResolvedNode,
+        meta: String = "{}"
+    ) {
+        self.overlay_id = overlay_id
+        self.layer = layer
+        self.start = start
+        self.end = end
+        self.duration = duration
+        self.anchor_source = anchor_source
+        self.node = node
+        self.meta = meta
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.overlay_id = try c.decode(String.self, forKey: .overlay_id)
+        self.layer = try c.decode(Int.self, forKey: .layer)
+        self.start = try c.decode(RationalTime.self, forKey: .start)
+        self.end = try c.decode(RationalTime.self, forKey: .end)
+        self.duration = try c.decode(RationalTime.self, forKey: .duration)
+        self.anchor_source = try c.decode(String.self, forKey: .anchor_source)
+        self.node = try c.decode(ResolvedNode.self, forKey: .node)
+        self.meta = try c.decodeIfPresent(String.self, forKey: .meta) ?? "{}"
+    }
 }
 
-public struct ResolvedBranchChoice: Codable, Sendable {
+public struct ResolvedBranchChoice: Codable, Sendable, Equatable {
     public let branch_point_id: String
     public let branch_id: String
     public let sequence_id: String
     public let available_branches: [String]
+
+    public init(
+        branch_point_id: String,
+        branch_id: String,
+        sequence_id: String,
+        available_branches: [String]
+    ) {
+        self.branch_point_id = branch_point_id
+        self.branch_id = branch_id
+        self.sequence_id = sequence_id
+        self.available_branches = available_branches
+    }
 }
 
-public struct ResolvedNodeChoiceTake: Codable, Sendable {
+public struct ResolvedNodeChoiceTake: Codable, Sendable, Equatable {
     public let id: String
     public let label: String
     public let kind: String
+
+    public init(id: String, label: String, kind: String) {
+        self.id = id
+        self.label = label
+        self.kind = kind
+    }
 }
 
-public struct ResolvedNodeChoice: Codable, Sendable {
+public struct ResolvedNodeChoice: Codable, Sendable, Equatable {
     public let choice_node_id: String
     public let label: String
     public let active_take_id: String
     public let available_takes: [ResolvedNodeChoiceTake]
+
+    public init(
+        choice_node_id: String,
+        label: String,
+        active_take_id: String,
+        available_takes: [ResolvedNodeChoiceTake]
+    ) {
+        self.choice_node_id = choice_node_id
+        self.label = label
+        self.active_take_id = active_take_id
+        self.available_takes = available_takes
+    }
 }
 
-public struct ResolvedOutput: Codable, Sendable {
+public struct ResolvedOutput: Codable, Sendable, Equatable {
     public let width: Int
     public let height: Int
     public let fps: RationalTime
@@ -138,9 +611,27 @@ public struct ResolvedOutput: Codable, Sendable {
     public let sample_rate: Int
     public let channels: Int
     public let target_lufs: Double
+
+    public init(
+        width: Int,
+        height: Int,
+        fps: RationalTime,
+        color_space: String,
+        sample_rate: Int,
+        channels: Int,
+        target_lufs: Double
+    ) {
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.color_space = color_space
+        self.sample_rate = sample_rate
+        self.channels = channels
+        self.target_lufs = target_lufs
+    }
 }
 
-public struct ResolvedPlan: Codable, Sendable {
+public struct ResolvedPlan: Codable, Sendable, Equatable {
     public let schema_version: String
     public let film_id: String
     public let output: ResolvedOutput
@@ -151,6 +642,30 @@ public struct ResolvedPlan: Codable, Sendable {
     public let spans: [ResolvedSpan]
     public let overlays: [ResolvedOverlay]
     public let warnings: [String]
+
+    public init(
+        schema_version: String,
+        film_id: String,
+        output: ResolvedOutput,
+        duration: RationalTime,
+        duration_seconds: Double,
+        branch_choices: [ResolvedBranchChoice],
+        node_choices: [ResolvedNodeChoice]? = nil,
+        spans: [ResolvedSpan],
+        overlays: [ResolvedOverlay],
+        warnings: [String]
+    ) {
+        self.schema_version = schema_version
+        self.film_id = film_id
+        self.output = output
+        self.duration = duration
+        self.duration_seconds = duration_seconds
+        self.branch_choices = branch_choices
+        self.node_choices = node_choices
+        self.spans = spans
+        self.overlays = overlays
+        self.warnings = warnings
+    }
 }
 
 public struct ResolveOptions: Sendable {
@@ -170,8 +685,15 @@ public struct ResolveOptions: Sendable {
 }
 
 public final class Cutfile {
-    private var db: OpaquePointer?
+    internal var db: OpaquePointer?
+    internal var headRevisionID: String?
+    internal var transactionDepth: Int = 0
     public let path: String
+
+    internal init(db: OpaquePointer, path: String) {
+        self.db = db
+        self.path = path
+    }
 
     public init(path: String) throws {
         self.path = path
@@ -183,30 +705,40 @@ public final class Cutfile {
             throw CutfileError.openFailed(msg)
         }
         self.db = handle
-
-        let appID = try querySingleInt32("PRAGMA application_id")
-        if appID != cutfileApplicationID {
+        do {
+            try validateHeader()
+        } catch {
             sqlite3_close(handle)
             self.db = nil
+            throw error
+        }
+    }
+
+    deinit {
+        close()
+    }
+
+    public func close() {
+        if let db {
+            sqlite3_close(db)
+            self.db = nil
+        }
+    }
+
+    internal func validateHeader() throws {
+        let appID = try querySingleInt32("PRAGMA application_id")
+        if appID != cutfileApplicationID {
             throw CutfileError.invalidHeader(
                 "Expected application_id 0x\(String(cutfileApplicationID, radix: 16)), got 0x\(String(appID, radix: 16))"
             )
         }
         let userVer = try querySingleInt32("PRAGMA user_version")
         if userVer != cutfileUserVersion {
-            sqlite3_close(handle)
-            self.db = nil
             throw CutfileError.invalidHeader("Unsupported version \(userVer)")
         }
     }
 
-    deinit {
-        if let db {
-            sqlite3_close(db)
-        }
-    }
-
-    private func prepare(_ sql: String) throws -> OpaquePointer {
+    internal func prepare(_ sql: String) throws -> OpaquePointer {
         guard let db else { throw CutfileError.queryFailed("Database closed") }
         var stmt: OpaquePointer?
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) != SQLITE_OK || stmt == nil {
@@ -215,7 +747,26 @@ public final class Cutfile {
         return stmt!
     }
 
-    private func querySingleInt32(_ sql: String) throws -> Int32 {
+    internal func exec(_ sql: String) throws {
+        guard let db else { throw CutfileError.queryFailed("Database closed") }
+        var errMsg: UnsafeMutablePointer<CChar>?
+        let rc = sqlite3_exec(db, sql, nil, nil, &errMsg)
+        if rc != SQLITE_OK {
+            let msg = errMsg.map { String(cString: $0) } ?? String(cString: sqlite3_errmsg(db))
+            if let errMsg { sqlite3_free(errMsg) }
+            throw CutfileError.queryFailed(msg)
+        }
+    }
+
+    internal func stepDone(_ stmt: OpaquePointer) throws {
+        guard let db else { throw CutfileError.queryFailed("Database closed") }
+        let rc = sqlite3_step(stmt)
+        if rc != SQLITE_DONE {
+            throw CutfileError.queryFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+    internal func querySingleInt32(_ sql: String) throws -> Int32 {
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_step(stmt) == SQLITE_ROW else {
@@ -224,21 +775,53 @@ public final class Cutfile {
         return sqlite3_column_int(stmt, 0)
     }
 
-    private func textCol(_ stmt: OpaquePointer, _ idx: Int32) -> String? {
+    internal func textCol(_ stmt: OpaquePointer, _ idx: Int32) -> String? {
         guard sqlite3_column_type(stmt, idx) != SQLITE_NULL,
               let ptr = sqlite3_column_text(stmt, idx) else { return nil }
         return String(cString: ptr)
     }
 
-    private func int64Col(_ stmt: OpaquePointer, _ idx: Int32) -> Int64? {
+    internal func int64Col(_ stmt: OpaquePointer, _ idx: Int32) -> Int64? {
         guard sqlite3_column_type(stmt, idx) != SQLITE_NULL else { return nil }
         return sqlite3_column_int64(stmt, idx)
     }
 
-    private func tableExists(_ name: String) throws -> Bool {
+    internal func intCol(_ stmt: OpaquePointer, _ idx: Int32) -> Int? {
+        int64Col(stmt, idx).map { Int($0) }
+    }
+
+    internal func bindText(_ stmt: OpaquePointer, _ idx: Int32, _ value: String) {
+        sqlite3_bind_text(stmt, idx, value, -1, sqliteTransient)
+    }
+
+    internal func bindOptionalText(_ stmt: OpaquePointer, _ idx: Int32, _ value: String?) {
+        if let value {
+            sqlite3_bind_text(stmt, idx, value, -1, sqliteTransient)
+        } else {
+            sqlite3_bind_null(stmt, idx)
+        }
+    }
+
+    internal func bindOptionalInt64(_ stmt: OpaquePointer, _ idx: Int32, _ value: Int64?) {
+        if let value {
+            sqlite3_bind_int64(stmt, idx, value)
+        } else {
+            sqlite3_bind_null(stmt, idx)
+        }
+    }
+
+    internal func bindOptionalInt(_ stmt: OpaquePointer, _ idx: Int32, _ value: Int?) {
+        if let value {
+            sqlite3_bind_int64(stmt, idx, Int64(value))
+        } else {
+            sqlite3_bind_null(stmt, idx)
+        }
+    }
+
+    internal func tableExists(_ name: String) throws -> Bool {
         let stmt = try prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1")
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, name, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        bindText(stmt, 1, name)
         return sqlite3_step(stmt) == SQLITE_ROW
     }
 
@@ -294,9 +877,12 @@ public final class Cutfile {
     }
 
     public func readEvent(id: String) throws -> EventRecord? {
-        let stmt = try prepare("SELECT id, asset_id, kind, label, in_num, in_den, out_num, out_den FROM events WHERE id = ?")
+        let stmt = try prepare("""
+            SELECT id, asset_id, kind, label, in_num, in_den, out_num, out_den, meta
+            FROM events WHERE id = ?
+        """)
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, id, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        bindText(stmt, 1, id)
         guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
         return EventRecord(
             id: textCol(stmt, 0)!,
@@ -304,17 +890,18 @@ public final class Cutfile {
             kind: textCol(stmt, 2)!,
             label: textCol(stmt, 3)!,
             inTime: RationalTime(sqlite3_column_int64(stmt, 4), sqlite3_column_int64(stmt, 5)),
-            outTime: RationalTime(sqlite3_column_int64(stmt, 6), sqlite3_column_int64(stmt, 7))
+            outTime: RationalTime(sqlite3_column_int64(stmt, 6), sqlite3_column_int64(stmt, 7)),
+            metaJSON: textCol(stmt, 8) ?? "{}"
         )
     }
 
     public func readLatestLock(nodeID: String) throws -> LockRecord? {
         let stmt = try prepare("""
-            SELECT node_id, input_hash, blob_sha256, cached_uri, sha256, locked_at
-            FROM locks WHERE node_id = ? ORDER BY locked_at DESC LIMIT 1
+            SELECT node_id, input_hash, blob_sha256, cached_uri, sha256, locked_at, meta
+            FROM locks WHERE node_id = ? ORDER BY locked_at DESC, rowid DESC LIMIT 1
         """)
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, nodeID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        bindText(stmt, 1, nodeID)
         guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
         return LockRecord(
             node_id: textCol(stmt, 0)!,
@@ -322,7 +909,8 @@ public final class Cutfile {
             blob_sha256: textCol(stmt, 2),
             cached_uri: textCol(stmt, 3),
             sha256: textCol(stmt, 4)!,
-            locked_at: textCol(stmt, 5)!
+            locked_at: textCol(stmt, 5)!,
+            metaJSON: textCol(stmt, 6) ?? "{}"
         )
     }
 
@@ -364,6 +952,17 @@ public final class Cutfile {
             return obj
         }
 
+        func mergeChoiceMeta(_ rawMeta: String, choiceNodeID: String, choiceTakeID: String) -> String {
+            var dict = parseJSONObject(rawMeta)
+            dict["choice_node_id"] = choiceNodeID
+            dict["choice_take_id"] = choiceTakeID
+            guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]),
+                  let str = String(data: data, encoding: .utf8) else {
+                return rawMeta
+            }
+            return str
+        }
+
         func readRawNode(stmt: OpaquePointer) -> RawNodeRow {
             let id = textCol(stmt, 0)!
             let kind = textCol(stmt, 1)!
@@ -401,7 +1000,7 @@ public final class Cutfile {
                 FROM nodes WHERE owner_kind = 'node' AND parent_node_id = ? ORDER BY ord ASC
             """)
             defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_text(stmt, 1, parentID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            bindText(stmt, 1, parentID)
             var out: [RawNodeRow] = []
             while sqlite3_step(stmt) == SQLITE_ROW {
                 out.append(readRawNode(stmt: stmt))
@@ -446,7 +1045,21 @@ public final class Cutfile {
                     ))
                 }
 
-                return try loadNode(chosenRow)
+                let resolvedChild = try loadNode(chosenRow)
+                return ResolvedNode(
+                    id: resolvedChild.id,
+                    kind: resolvedChild.kind,
+                    layer: resolvedChild.layer,
+                    asset_id: resolvedChild.asset_id,
+                    in: resolvedChild.in,
+                    out: resolvedChild.out,
+                    rate: resolvedChild.rate,
+                    op_name: resolvedChild.op_name,
+                    params: resolvedChild.params,
+                    inputs: resolvedChild.inputs,
+                    lock: resolvedChild.lock,
+                    meta: mergeChoiceMeta(resolvedChild.meta, choiceNodeID: row.id, choiceTakeID: chosenID)
+                )
             }
 
             let children = try childRows.map { try loadNode($0) }
@@ -460,8 +1073,10 @@ public final class Cutfile {
                 out: row.outTime,
                 rate: row.rate,
                 op_name: row.opName,
+                params: row.paramsJSON ?? "{}",
                 inputs: children,
-                lock: lock
+                lock: lock,
+                meta: row.metaJSON ?? "{}"
             )
         }
 
@@ -471,8 +1086,8 @@ public final class Cutfile {
                 FROM nodes WHERE owner_kind = 'take' AND span_id = ? AND take_id = ? ORDER BY ord ASC
             """)
             defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_text(stmt, 1, spanID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-            sqlite3_bind_text(stmt, 2, takeID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            bindText(stmt, 1, spanID)
+            bindText(stmt, 2, takeID)
             var rows: [RawNodeRow] = []
             while sqlite3_step(stmt) == SQLITE_ROW {
                 rows.append(readRawNode(stmt: stmt))
@@ -486,7 +1101,7 @@ public final class Cutfile {
                 FROM nodes WHERE owner_kind = 'overlay' AND overlay_id = ? ORDER BY ord ASC LIMIT 1
             """)
             defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_text(stmt, 1, overlayID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            bindText(stmt, 1, overlayID)
             guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
             let row = readRawNode(stmt: stmt)
             return try loadNode(row)
@@ -516,7 +1131,7 @@ public final class Cutfile {
 
             let stmt = try prepare("SELECT item_kind, item_id FROM sequence_items WHERE sequence_id = ? ORDER BY ord ASC")
             defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_text(stmt, 1, sequenceID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            bindText(stmt, 1, sequenceID)
 
             var items: [(String, String)] = []
             while sqlite3_step(stmt) == SQLITE_ROW {
@@ -525,20 +1140,21 @@ public final class Cutfile {
 
             for (kind, itemID) in items {
                 if kind == "span" {
-                    let sStmt = try prepare("SELECT id, active_take_id FROM spans WHERE id = ?")
+                    let sStmt = try prepare("SELECT id, active_take_id, meta FROM spans WHERE id = ?")
                     defer { sqlite3_finalize(sStmt) }
-                    sqlite3_bind_text(sStmt, 1, itemID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                    bindText(sStmt, 1, itemID)
                     guard sqlite3_step(sStmt) == SQLITE_ROW else {
                         warnings.append("Missing span '\(itemID)' in sequence '\(sequenceID)'")
                         continue
                     }
                     let spanID = textCol(sStmt, 0)!
                     let takeID = options.takeOverrides[spanID] ?? textCol(sStmt, 1)!
+                    let spanMeta = textCol(sStmt, 2) ?? "{}"
 
                     let tStmt = try prepare("SELECT duration_num, duration_den FROM takes WHERE span_id = ? AND id = ?")
                     defer { sqlite3_finalize(tStmt) }
-                    sqlite3_bind_text(tStmt, 1, spanID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-                    sqlite3_bind_text(tStmt, 2, takeID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                    bindText(tStmt, 1, spanID)
+                    bindText(tStmt, 2, takeID)
                     guard sqlite3_step(tStmt) == SQLITE_ROW else {
                         throw CutfileError.resolutionFailed("Active take '\(takeID)' not found on span '\(spanID)'")
                     }
@@ -556,13 +1172,14 @@ public final class Cutfile {
                         start: start,
                         end: end,
                         duration: duration,
-                        nodes: nodes
+                        nodes: nodes,
+                        meta: spanMeta
                     ))
                     spanMap[spanID] = SpanCtx(start: start, end: end, nodes: nodes)
                 } else if kind == "branch_point" {
                     let bpStmt = try prepare("SELECT id, active_branch_id FROM branch_points WHERE id = ?")
                     defer { sqlite3_finalize(bpStmt) }
-                    sqlite3_bind_text(bpStmt, 1, itemID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                    bindText(bpStmt, 1, itemID)
                     guard sqlite3_step(bpStmt) == SQLITE_ROW else {
                         warnings.append("Missing branch_point '\(itemID)' in sequence '\(sequenceID)'")
                         continue
@@ -572,7 +1189,7 @@ public final class Cutfile {
 
                     let bStmt = try prepare("SELECT id, sequence_id FROM branches WHERE branch_point_id = ? ORDER BY id ASC")
                     defer { sqlite3_finalize(bStmt) }
-                    sqlite3_bind_text(bStmt, 1, bpID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                    bindText(bStmt, 1, bpID)
                     var allBranches: [(String, String)] = []
                     while sqlite3_step(bStmt) == SQLITE_ROW {
                         allBranches.append((textCol(bStmt, 0)!, textCol(bStmt, 1)!))
@@ -632,7 +1249,7 @@ public final class Cutfile {
             SELECT id, layer, start_ref_span_id, start_event_id, start_edge,
                    start_offset_num, start_offset_den, start_fallback_num, start_fallback_den,
                    duration_num, duration_den, end_ref_span_id, end_event_id, end_edge,
-                   end_offset_num, end_offset_den
+                   end_offset_num, end_offset_den, meta
             FROM overlays ORDER BY layer ASC, id ASC
         """)
         defer { sqlite3_finalize(ovStmt) }
@@ -649,6 +1266,7 @@ public final class Cutfile {
                 if let n = int64Col(ovStmt, 7), let d = int64Col(ovStmt, 8) { return RationalTime(n, d) }
                 return nil
             }()
+            let overlayMeta = textCol(ovStmt, 16) ?? "{}"
 
             guard let (startTime, source) = try resolveAnchor(
                 overlayID: ovID,
@@ -687,12 +1305,16 @@ public final class Cutfile {
                 end: endTime,
                 duration: endTime - startTime,
                 anchor_source: source,
-                node: node
+                node: node,
+                meta: overlayMeta
             ))
         }
 
         var totalDuration = cursor
         for ov in overlays where ov.end > totalDuration {
+            if ov.node.kind == "op", let opName = ov.node.op_name, opName.hasPrefix("color.") {
+                continue
+            }
             totalDuration = ov.end
         }
 

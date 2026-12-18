@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "Cutfile",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v14), .iOS(.v17)],
     products: [
         .library(name: "Cutfile", targets: ["Cutfile"]),
         .executable(name: "cutfile-cli", targets: ["CutfileCLI"]),
@@ -16,6 +16,7 @@ let package = Package(
             linkerSettings: [
                 .linkedLibrary("sqlite3"),
                 .linkedFramework("CoreMedia"),
+                .linkedFramework("CryptoKit"),
             ]
         ),
         .executableTarget(
@@ -28,8 +29,8 @@ let package = Package(
             dependencies: ["Cutfile"],
             path: "Sources/CutfileHTMLRender",
             linkerSettings: [
-                .linkedFramework("AppKit"),
-                .linkedFramework("WebKit"),
+                .linkedFramework("AppKit", .when(platforms: [.macOS])),
+                .linkedFramework("WebKit", .when(platforms: [.macOS])),
             ]
         ),
         .testTarget(
