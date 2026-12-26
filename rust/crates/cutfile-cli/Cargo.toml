@@ -1,0 +1,20 @@
+[package]
+name = "cutfile-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native cross-platform cutfile-rs CLI for inspecting, resolving, auditioning, and testing Cutfile (.cut) films"
+
+[[bin]]
+name = "cutfile-rs"
+path = "src/main.rs"
+
+[features]
+default = []
+gpu = ["cutfile-gpu/gpu"]
+
+[dependencies]
+cutfile-core = { path = "../cutfile-core" }
+cutfile-audio = { path = "../cutfile-audio" }
+cutfile-gpu = { path = "../cutfile-gpu" }
+serde_json = "1"

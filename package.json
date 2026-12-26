@@ -1,0 +1,80 @@
+{
+  "name": "@cutfile/cli",
+  "version": "0.2.0",
+  "description": "An open file format that gives an agent the full context of a film",
+  "type": "module",
+  "license": "MIT",
+  "author": "internetVin",
+  "homepage": "https://github.com/internetvin/cutfile#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/internetvin/cutfile.git"
+  },
+  "bugs": {
+    "url": "https://github.com/internetvin/cutfile/issues"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "bin": {
+    "cutfile": "bin/cutfile.mjs"
+  },
+  "exports": {
+    ".": "./dist/index.js",
+    "./store": "./dist/store.js",
+    "./rational": "./dist/rational.js",
+    "./resolve": "./dist/resolve.js",
+    "./author": "./dist/author.js",
+    "./doctor": "./dist/doctor.js",
+    "./export": "./dist/export.js",
+    "./events": "./dist/events.js",
+    "./fonts": "./dist/fonts.js",
+    "./lut": "./dist/lut.js",
+    "./locks": "./dist/locks.js",
+    "./pack": "./dist/pack.js",
+    "./blender": "./dist/blender.js",
+    "./compile-audio": "./dist/compile-audio.js",
+    "./compile-video": "./dist/compile-video.js",
+    "./inspect": "./dist/inspect.js",
+    "./mcp": "./dist/mcp.js",
+    "./types": "./dist/types.js",
+    "./comments": "./dist/comments.js"
+  },
+  "files": [
+    "bin/cutfile.mjs",
+    "dist/",
+    "skills/",
+    "python/cutfile.py",
+    "schema.sql",
+    "AGENTS.md",
+    "DOCS.md",
+    "SPEC.md",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "test": "node --no-warnings ./bin/cutfile.mjs test",
+    "test:ai": "node --no-warnings ./bin/cutfile.mjs test --ai",
+    "build": "node --no-warnings scripts/build.mjs",
+    "prepack": "node --no-warnings scripts/build.mjs",
+    "test:install": "node scripts/test-install.mjs"
+  },
+  "keywords": [
+    "video",
+    "film",
+    "editing",
+    "ai-filmmaking",
+    "sqlite",
+    "computational-film",
+    "cutfile",
+    "otio",
+    "fcpxml",
+    "cli",
+    "agents",
+    "mcp"
+  ]
+}

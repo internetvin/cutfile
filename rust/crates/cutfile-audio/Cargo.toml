@@ -1,0 +1,11 @@
+[package]
+name = "cutfile-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ultra-fast cross-platform in-RAM PCM radio-edit audio compiler for Cutfile (.cut)"
+
+[dependencies]
+cutfile-core = { path = "../cutfile-core" }
+serde_json = "1"
+thiserror = "2"
